@@ -1,0 +1,8 @@
+python /workspace/run_qwen35_temporal_grounding_updated.py \
+--model_id "Qwen/Qwen3.5-9B" \
+--video_dir "/workspace/ActivityNet_Captions/Activity_Videos" \
+--dataset_source "friedrichor/ActivityNet_Captions" \
+--split "val3" \
+--max_samples 20 \
+--nframes 64 \
+--output_file "/workspace/val1_grounding_results.jsonl"
