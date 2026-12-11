@@ -1,0 +1,31 @@
+### model
+model_name_or_path: Qwen/Qwen3.5-4B
+trust_remote_code: true
+flash_attn: sdpa
+video_fps: 1.0
+video_maxlen: 128
+video_max_pixels: 32768
+video_min_pixels: 1024
+
+### method
+stage: sft
+do_predict: true
+predict_with_generate: true
+finetuning_type: lora
+
+### dataset
+eval_dataset: anet_tvg_val1_500
+template: qwen3_5
+enable_thinking: false
+cutoff_len: 12288
+preprocessing_num_workers: 8
+
+### output
+output_dir: /workspace/work/eval/base_val1_500
+overwrite_output_dir: true
+
+### eval / generate
+per_device_eval_batch_size: 1
+bf16: true
+do_sample: false
+max_new_tokens: 64
