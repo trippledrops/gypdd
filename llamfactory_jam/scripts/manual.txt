@@ -1,0 +1,12 @@
+1. Run baseline result before any training:
+llamafactory-cli train configs/eval_template.yaml
+
+2. Evaluate baseline inference result
+python3 ../scripts/eval_tvg.py /workspace/work/eval/base_val1_500/generated_predictions.jsonl
+# Samples: 500 | Valid JSON: 100.00%
+# R@1 IoU@0.3: 0.5920 | IoU@0.5: 0.4300 | IoU@0.7: 0.2880 | mIoU: 0.4320
+
+check gpu memory usage
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader,nounits
+
+llamafactory-cli train configs/qwen3_5_4b_anet_sft.yaml overwrite_output_dir=true
