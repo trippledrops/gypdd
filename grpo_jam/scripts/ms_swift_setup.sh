@@ -1,3 +1,4 @@
+#!/bin/bash
 # 1. 系统依赖（ffmpeg 给 torchcodec 解码视频用，tmux 防断线）
 apt-get update && apt-get install -y ffmpeg git tmux ninja-build
 

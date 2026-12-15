@@ -1,6 +1,9 @@
 import re
 from typing import Any, List
-from swift.plugin import ORM, orms
+try:
+    from  swift.rewards import ORM, orms
+except ImportError:
+    from swift.plugin import ORM, orms
 
 THINK_ANS_RE = re.compile(
     r"^\s*<think>.*?</think>\s*<answer>(.*?)</answer>\s*$",
