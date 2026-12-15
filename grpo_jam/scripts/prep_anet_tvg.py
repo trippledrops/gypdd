@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 PROMPT_TMPL = (
-    "<video>This video is {duration:.1f} seconds long. "
-    'Find the exact start and end timestamps (in seconds) when the following event happens: "{query}" '
-    "Put your brief reasoning inside <think>...</think>, and output the final interval as "
-    "[start, end] (in seconds, 1 decimal place) inside <answer>...</answer>."
+"<video>This video is {duration:.1f} seconds long. "
+'Find the exact start and end timestamps (in seconds) when the following event happens: "{query}" '
+"You must think concisely in less than 150 words inside <think>...</think> to locate the event, "
+"and then directly output the final interval as [start, end] (in seconds, 1 decimal place) inside <answer>...</answer>. "
+"Avoid any redundant talking."
 )
 
 COLDSTART_RESP_TMPL = (
