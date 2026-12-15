@@ -10,8 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 PROMPT_TMPL = (
     "<video>This video is {duration:.1f} seconds long. "
     'Find the exact start and end timestamps (in seconds) when the following event happens: "{query}" '
-    "Put your brief reasoning inside <think>...</think>, and output the final interval as "
-    "[start, end] (in seconds, 1 decimal place) inside <answer>...</answer>."
+    "Output the final interval as [start, end] (in seconds, 1 decimal place) inside <answer>...</answer>."
 )
 
 COLDSTART_RESP_TMPL = (
