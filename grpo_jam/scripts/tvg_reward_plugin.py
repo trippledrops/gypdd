@@ -98,5 +98,28 @@ class VtgTiouORM(ORM):
         return rewards
 
 
+class VtgLengthPenaltyORM(ORM):
+    """软性长度惩罚：
+    理想生成长度（含思考）控制在 300 tokens 内。
+    超过 300 词的部分线性扣分，最多扣 0.4 分，倒逼模型精简思考。
+    """
+
+    def __call__(self, completions: List[Any], **kwargs) -> List[float]:
+        rewards = []
+        for comp in completions:
+            text = _to_text(comp)
+            # 粗略估计 Token 数量 (按空格切分)
+            token_len = len(text.split())
+            if token_len <= 300:
+                rewards.append(0.0)
+            else:
+                # 每多出 50 个 token 扣除 0.05 分，惩罚上限为 0.4 分
+                penalty = min(0.4, (token_len - 300) / 50 * 0.05)
+                rewards.append(-float(penalty))
+        return rewards
+
+
 orms["vtg_format"] = VtgFormatORM
 orms["vtg_tiou"] = VtgTiouORM
+orms["vtg_length_penalty"] = VtgLengthPenaltyORM
+
