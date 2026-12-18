@@ -10,16 +10,16 @@ from typing import Any, Dict, List, Optional, Tuple
 PROMPT_TMPL = (
     "<video>This video is {duration:.1f} seconds long. "
     'Find the exact start and end timestamps (in seconds) when the following event happens: "{query}" '
-    "Put your brief reasoning inside <think>...</think>, and output the final interval as "
-    "[start, end] (in seconds, 1 decimal place) inside <answer>...</answer>."
+    "Return ONLY a valid JSON object with start and end times in seconds (1 decimal place, do NOT use MM:SS format, "
+    'no markdown code blocks, no extra text), e.g., {{"start": 12.5, "end": 34.0}}.'
 )
 
+# 仅在你做 SFT 时用到；直接跳过 SFT 跑 GRPO 时此模板不会生效
 COLDSTART_RESP_TMPL = (
-    "<think>Looking at the video timeline (0.0s to {duration:.1f}s), "
-    "the described event begins at {start:.1f}s and ends at {end:.1f}s.</think>\n"
-    "<answer>[{start:.1f}, {end:.1f}]</answer>"
+    "<think>\nLooking at the video timeline (0.0s to {duration:.1f}s), "
+    "the described event begins at {start:.1f}s and ends at {end:.1f}s.\n</think>\n\n"
+    '{{"start": {start:.1f}, "end": {end:.1f}}}'
 )
-
 
 def ffprobe_duration(path: Path) -> Optional[float]:
     try:
