@@ -99,9 +99,9 @@ SYSTEM_PROMPT = (
 EPISODE_USER_PROMPT = (
     "<video>\n"
     "Watch this robot manipulation episode (duration: {duration:.1f}s) and "
-    "segment it into chronological subtasks. Return ONLY a JSON object with "
-    'keys "instruction" (overall task) and "subtasks" (list of objects with '
-    '"start", "end", and "label").'
+    "segment it into chronological subtask annotations. Return ONLY a JSON "
+    'object with key "subtask-annotation" mapping to a list of objects, each '
+    'with "start", "end" (in seconds), and "data" (the subtask description).'
 )
 
 CLIP_USER_PROMPT = (
@@ -123,17 +123,17 @@ class EpisodeRef:
 
 @dataclasses.dataclass
 class SubtaskSegment:
-  """Contiguous subtask interval in seconds relative to episode start."""
+  """Contiguous /subtask-annotation interval in seconds relative to episode start."""
 
   start: float
   end: float
-  label: str
+  data: str
 
   def to_dict(self) -> dict[str, Any]:
     return {
         "start": round(self.start, 2),
         "end": round(self.end, 2),
-        "label": self.label,
+        "data": self.data,
     }
 
 
@@ -356,53 +356,56 @@ def inspect_mcap_topics(mcap_path: Path) -> None:
         )
 
 
+def _extract_msg_time_ns(proto_msg: Any, fallback_log_time_ns: int) -> int:
+  """Extract timestamp in nanoseconds from proto_msg.timestamp.{seconds,nanos}."""
+  ts = getattr(proto_msg, "timestamp", None)
+  if ts is not None:
+    sec = getattr(ts, "seconds", 0)
+    nanos = getattr(ts, "nanos", 0)
+    total = int(sec) * 1_000_000_000 + int(nanos)
+    if total > 0:
+      return total
+  return fallback_log_time_ns
+
+
 def parse_annotations(
     annotation_mcap: Path,
     t0_ns: int,
     duration_sec: float,
     min_segment_sec: float = 0.25,
-) -> tuple[str, list[SubtaskSegment]]:
-  """Parse /instruction and /subtask-annotation from annotation.mcap."""
-  instruction = ""
+) -> list[SubtaskSegment]:
+  """Parse /subtask-annotation messages (timestamp + data) from annotation.mcap."""
   raw_events: list[tuple[float, str]] = []
 
   with annotation_mcap.open("rb") as f:
     reader = make_reader(f, decoder_factories=[DecoderFactory()])
     for _schema, channel, message, proto_msg in reader.iter_decoded_messages():
-      topic = channel.topic.lower()
-      rel_t = max(0.0, (message.log_time - t0_ns) / 1e9)
-
-      if "instruction" in topic and not instruction:
-        instruction = _extract_text_field(proto_msg)
-      elif "subtask" in topic or "annotation" in topic:
-        # Handle either structured (start/end/label) or per-frame string msgs.
-        if hasattr(proto_msg, "start_time") and hasattr(proto_msg, "end_time"):
-          label = _extract_text_field(proto_msg)
-          if label:
-            raw_events.append((rel_t, label))
-        else:
-          label = _extract_text_field(proto_msg)
-          if label:
-            raw_events.append((rel_t, label))
+      if channel.topic.lower() != "/subtask-annotation":
+        continue
+      msg_ns = _extract_msg_time_ns(proto_msg, message.log_time)
+      rel_t = max(0.0, (msg_ns - t0_ns) / 1e9)
+      data_str = _extract_text_field(proto_msg)
+      if data_str:
+        raw_events.append((rel_t, data_str))
 
   raw_events.sort(key=lambda x: x[0])
 
-  # Collapse consecutive identical labels into contiguous (start, end, label).
+  # Collapse consecutive identical annotations into contiguous (start, end, data).
   segments: list[SubtaskSegment] = []
-  for idx, (t_sec, label) in enumerate(raw_events):
-    if segments and segments[-1].label == label:
+  for t_sec, data_str in raw_events:
+    if segments and segments[-1].data == data_str:
       continue
     if segments:
       segments[-1].end = min(duration_sec, t_sec)
-    segments.append(SubtaskSegment(start=t_sec, end=duration_sec, label=label))
+    segments.append(SubtaskSegment(start=t_sec, end=duration_sec, data=data_str))
 
   if segments:
     segments[-1].end = max(segments[-1].end, duration_sec)
     segments = [
-        s for s in segments if (s.end - s.start) >= min_segment_sec and s.label
+        s for s in segments if (s.end - s.start) >= min_segment_sec and s.data
     ]
 
-  return instruction, segments
+  return segments
 
 
 def _classify_camera_topic(topic: str) -> str | None:
@@ -642,20 +645,17 @@ def process_single_episode(
       tile_height=args.tile_height,
   )
 
-  instruction, segments = parse_annotations(
+  segments = parse_annotations(
       annotation_mcap=ann_mcap,
       t0_ns=t0_ns,
       duration_sec=duration_sec,
   )
-  if not instruction:
-    instruction = ep.task.replace("_", " ")
   if not segments:
-    logger.warning("Skipping %s: no valid subtask segments.", ep.episode_id)
+    logger.warning("Skipping %s: no valid /subtask-annotation segments.", ep.episode_id)
     return []
 
   solution_obj = {
-      "instruction": instruction,
-      "subtasks": [s.to_dict() for s in segments],
+      "subtask-annotation": [s.to_dict() for s in segments],
   }
   solution_json = json.dumps(solution_obj, ensure_ascii=False)
   user_prompt = EPISODE_USER_PROMPT.format(duration=duration_sec)
@@ -704,7 +704,7 @@ def process_single_episode(
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": CLIP_USER_PROMPT},
-                {"role": "assistant", "content": seg.label},
+                {"role": "assistant", "content": seg.data},
             ],
             "videos": [str(clip_mp4.resolve())],
             "metadata": {

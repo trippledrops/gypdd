@@ -26,11 +26,7 @@ if [[ "${SKIP_INSTALL}" != "1" ]]; then
   echo "[1/5] Installing Python packages (ms-swift, vllm, qwen-vl-utils, flash-attn)..."
   python3 -m pip install -U pip wheel setuptools packaging ninja
   python3 -m pip install -U \
-    mcap \
-    mcap-protobuf-support \
     ms-swift \
-    numpy \
-    tqdm \
     vllm \
     qwen-vl-utils \
     decord \
@@ -157,7 +153,8 @@ for split in ("sft", "grpo", "val"):
                 if split in ("grpo", "val"):
                     assert "solution" in rec, f"{path}:{idx} missing solution"
                     sol = json.loads(rec["solution"])
-                    assert "subtasks" in sol and len(sol["subtasks"]) > 0
+                    assert "subtask-annotation" in sol and len(sol["subtask-annotation"]) > 0
+                    assert "data" in sol["subtask-annotation"][0]
                 for vpath in rec["videos"]:
                     vp = Path(vpath)
                     assert vp.exists(), f"Missing video referenced in {path}:{idx}: {vp}"
