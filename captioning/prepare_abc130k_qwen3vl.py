@@ -457,9 +457,21 @@ def _decode_camera_packets(
   prev_frame: av.VideoFrame | None = None
 
   def _to_resized_rgb(vframe: av.VideoFrame) -> np.ndarray:
-    return vframe.reformat(
-        width=out_width, height=out_height, format="rgb24"
+    """Proportionally resize to fit (out_width, out_height) with zero distortion."""
+    src_w, src_h = vframe.width, vframe.height
+    scale = min(out_width / src_w, out_height / src_h)
+    new_w = max(2, min(out_width, int(round(src_w * scale))))
+    new_h = max(2, min(out_height, int(round(src_h * scale))))
+    rgb = vframe.reformat(
+        width=new_w, height=new_h, format="rgb24"
     ).to_ndarray(format="rgb24")
+    if new_w == out_width and new_h == out_height:
+      return rgb
+    canvas = np.zeros((out_height, out_width, 3), dtype=np.uint8)
+    y0 = (out_height - new_h) // 2
+    x0 = (out_width - new_w) // 2
+    canvas[y0 : y0 + new_h, x0 : x0 + new_w] = rgb
+    return canvas
 
   def _handle_frame(cur_ts: int, cur_frame: av.VideoFrame) -> None:
     nonlocal t_idx, prev_ts, prev_frame
@@ -589,16 +601,21 @@ def extract_tiled_video(
   ]
   frame_rel_times = [(t - t0_ns) / 1e9 for t in target_times_ns]
 
-  half_h = tile_height // 2
-  half_w = tile_width // 2
+  # Proportional slots: 16:9 top camera (e.g. 640x360) over two 4:3 wrist
+  # cameras (e.g. 320x240 each) -> 640x600 total; each stream is also
+  # aspect-ratio-preserved (letterbox/pillarbox) so no camera is ever stretched.
+  top_h = ((tile_width * 9) // 16) & ~1
+  wrist_h = ((tile_width * 3) // 8) & ~1
+  half_w = (tile_width // 2) & ~1
 
   decoded_views: dict[str, list[np.ndarray]] = {}
   for cam_key in list(cam_packets.keys()):
     pkts = cam_packets.pop(cam_key)
     pkts.sort(key=lambda x: x[0])
     cam_w = tile_width if cam_key == "top" else half_w
+    cam_h = top_h if cam_key == "top" else wrist_h
     frames = _decode_camera_packets(
-        pkts, target_times_ns, cam_w, half_h, keyframes_only=keyframes_only
+        pkts, target_times_ns, cam_w, cam_h, keyframes_only=keyframes_only
     )
     del pkts
     if frames:
@@ -607,8 +624,8 @@ def extract_tiled_video(
   if not decoded_views:
     raise RuntimeError(f"Failed to decode any camera frames in {episode_mcap}")
 
-  blank_top = np.zeros((half_h, tile_width, 3), dtype=np.uint8)
-  blank_wrist = np.zeros((half_h, half_w, 3), dtype=np.uint8)
+  blank_top = np.zeros((top_h, tile_width, 3), dtype=np.uint8)
+  blank_wrist = np.zeros((wrist_h, half_w, 3), dtype=np.uint8)
 
   composite_frames: list[np.ndarray] = []
   for i in range(num_frames):
