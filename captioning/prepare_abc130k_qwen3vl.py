@@ -2,51 +2,42 @@
 """Download annotated XDOF/ABC-130k episodes from Hugging Face and build 3
 Qwen3-VL datasets (SFT, GRPO, Validation) in ms-swift JSONL format.
 
-Key features:
-  1. Scans XDOF/ABC-130k on Hugging Face and keeps ONLY episodes that have
-     both `episode.mcap` and `annotation.mcap`.
-  2. Performs deterministic, task-stratified splitting into 3 disjoint sets
-     (SFT, GRPO, Validation) BEFORE downloading, with optional unseen-task
-     holdout for validation.
-  3. Downloads only the selected episodes to `--output-dir/raw_mcap`.
-  4. Decodes synchronized multi-view cameras (top + left/right wrist) from
-     `episode.mcap` into a 3-view tiled MP4 (top on top, left/right wrist
-     side-by-side below) at a configurable FPS.
-  5. Extracts `/instruction` and timestamped `/subtask-annotation` segments
-     from `annotation.mcap` (using self-describing MCAP protobuf schemas).
-  6. Exports:
-       - `<output-dir>/datasets/sft.jsonl`  (full-episode + optional clip SFT)
-       - `<output-dir>/datasets/grpo.jsonl` (prompt + structured `solution`)
-       - `<output-dir>/datasets/val.jsonl`  (prompt + structured `solution`)
+Optimized for high-throughput multi-core CPU pods (16–32 vCPUs):
+  - Uses ProcessPoolExecutor (true multi-core, bypasses Python GIL).
+  - Filters MCAP channels via `topics=...` so non-camera topics (high-rate
+    joint states, actions, IMU, depth) are never deserialized.
+  - Streams H.264/H.265 decode with `NONREF` frame skipping, keeping only
+    the <=64 target frames resized directly to tile size (~100 MB RAM/worker).
+  - Encodes tiled MP4s with `libx264 -preset ultrafast -threads 1`.
+  - Downloads raw `.mcap` files to fast local `--tmp-dir` (default `/tmp`),
+    writes only the compact MP4s + JSONLs to `/workspace/abc130k`, and
+    deletes each episode's raw `.mcap` immediately after processing.
+  - Streams JSONL output as episodes finish (resumable, low RAM).
 
 Dependencies (install in your local venv, outside google3):
-  pip install huggingface_hub mcap mcap-protobuf-support av numpy tqdm
-  (ffmpeg CLI optional; PyAV handles both decoding and MP4 encoding.)
+  pip install huggingface_hub hf_transfer mcap mcap-protobuf-support av numpy tqdm
 
 Example:
-  # Recommended sweet spot (default: 5k SFT / 1.5k GRPO / 500 val, w/ clips):
-  python3 prepare_abc130k_qwen3vl.py --output-dir /workspace/abc130k/qwen3vl
-
-  # Fast pilot (1k SFT / 400 GRPO / 200 val):
-  python3 prepare_abc130k_qwen3vl.py --tier pilot --output-dir /workspace/abc130k/pilot
-
-  # High-accuracy scale (15k SFT / 3.5k GRPO / 1k val):
-  python3 prepare_abc130k_qwen3vl.py --tier scale --output-dir /workspace/abc130k/scale
+  export HF_HUB_ENABLE_HF_TRANSFER=1
+  python3 prepare_abc130k_qwen3vl.py --tier sweet_spot --num-workers 14
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import dataclasses
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import random
 import re
-from typing import Any, Iterable
+import shutil
+import tempfile
+from typing import Any
 
 import av
 from huggingface_hub import HfApi, hf_hub_download
@@ -137,13 +128,31 @@ class SubtaskSegment:
     }
 
 
+@dataclasses.dataclass(frozen=True)
+class WorkerConfig:
+  """Picklable configuration passed to ProcessPoolExecutor workers."""
+
+  repo_id: str
+  revision: str
+  hf_token: str | None
+  fps: float
+  max_frames: int
+  tile_width: int
+  tile_height: int
+  include_clip_sft: bool
+  max_clips_per_episode: int
+  keyframes_only: bool
+  keep_raw_mcap: bool
+  tmp_dir: str
+  videos_dir: str
+
+
 # ---------------------------------------------------------------------------
 # 1. Hugging Face discovery & stratified splitting
 # ---------------------------------------------------------------------------
 
 
 def _infer_task_from_path(rel_dir: str) -> str:
-  """Extract task name from path like `data/train/task=fold_box/episode_001`."""
   match = re.search(r"task=([^/]+)", rel_dir)
   if match:
     return match.group(1)
@@ -170,10 +179,10 @@ def discover_annotated_episodes(
   for fpath in all_files:
     if path_prefix and not fpath.startswith(path_prefix):
       continue
-    name = Path(fpath).name
-    if name in ("episode.mcap", "annotation.mcap"):
-      parent = str(Path(fpath).parent)
-      by_dir[parent].add(name)
+    if fpath.endswith("/episode.mcap") or fpath == "episode.mcap":
+      by_dir[str(Path(fpath).parent)].add("episode.mcap")
+    elif fpath.endswith("/annotation.mcap") or fpath == "annotation.mcap":
+      by_dir[str(Path(fpath).parent)].add("annotation.mcap")
 
   annotated: list[EpisodeRef] = []
   for parent, files in sorted(by_dir.items()):
@@ -203,7 +212,6 @@ def _stratified_sample(
     target_count: int,
     rng: random.Random,
 ) -> list[EpisodeRef]:
-  """Round-robin sample across tasks for balanced task diversity."""
   if target_count <= 0:
     return []
   selected: list[EpisodeRef] = []
@@ -231,10 +239,7 @@ def split_episodes(
     holdout_val_tasks: int,
     seed: int,
 ) -> dict[str, list[tuple[EpisodeRef, bool]]]:
-  """Create disjoint (sft, grpo, val) splits, stratified by task.
-
-  Returns a dict mapping split name -> list of (EpisodeRef, is_unseen_task).
-  """
+  """Create disjoint (sft, grpo, val) splits, stratified by task."""
   rng = random.Random(seed)
   by_task: dict[str, list[EpisodeRef]] = defaultdict(list)
   for ep in episodes:
@@ -249,8 +254,6 @@ def split_episodes(
   if holdout_val_tasks > 0 and len(all_tasks) > holdout_val_tasks:
     unseen_tasks = set(all_tasks[:holdout_val_tasks])
     unseen_pool = {t: by_task.pop(t) for t in unseen_tasks}
-    # Cap unseen-task episodes to at most half of val_count so val tests both
-    # seen-task and unseen-task generalization.
     unseen_budget = max(1, val_count // 2)
     for ep in _stratified_sample(unseen_pool, unseen_budget, rng):
       val_unseen.append((ep, True))
@@ -289,17 +292,17 @@ def download_episode(
     ep: EpisodeRef,
     repo_id: str,
     revision: str,
-    raw_dir: Path,
+    dest_dir: Path,
     token: str | None,
 ) -> tuple[Path, Path]:
-  """Download episode.mcap and annotation.mcap for a single episode."""
+  """Download episode.mcap and annotation.mcap into dest_dir."""
   ep_local = Path(
       hf_hub_download(
           repo_id=repo_id,
           filename=ep.episode_mcap_path,
           repo_type="dataset",
           revision=revision,
-          local_dir=str(raw_dir),
+          local_dir=str(dest_dir),
           token=token,
       )
   )
@@ -309,7 +312,7 @@ def download_episode(
           filename=ep.annotation_mcap_path,
           repo_type="dataset",
           revision=revision,
-          local_dir=str(raw_dir),
+          local_dir=str(dest_dir),
           token=token,
       )
   )
@@ -317,27 +320,35 @@ def download_episode(
 
 
 # ---------------------------------------------------------------------------
-# 3. MCAP parsing (annotations + synchronized 3-view video)
+# 3. Fast MCAP parsing (topic-filtered + streaming decode)
 # ---------------------------------------------------------------------------
 
 
 def _extract_text_field(proto_msg: Any) -> str:
-  """Extract the text payload from a protobuf message defensively."""
-  for attr in ("data", "text", "label", "annotation", "instruction", "value"):
+  for attr in ("data", "text", "label", "annotation", "value"):
     if hasattr(proto_msg, attr):
       val = getattr(proto_msg, attr)
       if isinstance(val, str) and val.strip():
         return val.strip()
-  # Fallback: inspect protobuf descriptor fields for any non-empty string.
   if hasattr(proto_msg, "ListFields"):
-    for field_desc, value in proto_msg.ListFields():
+    for _field_desc, value in proto_msg.ListFields():
       if isinstance(value, str) and value.strip():
         return value.strip()
   return str(proto_msg).strip()
 
 
+def _extract_msg_time_ns(proto_msg: Any, fallback_log_time_ns: int) -> int:
+  ts = getattr(proto_msg, "timestamp", None)
+  if ts is not None:
+    sec = getattr(ts, "seconds", 0)
+    nanos = getattr(ts, "nanos", 0)
+    total = int(sec) * 1_000_000_000 + int(nanos)
+    if total > 0:
+      return total
+  return fallback_log_time_ns
+
+
 def inspect_mcap_topics(mcap_path: Path) -> None:
-  """Print topics, schema names, and sample counts for debugging."""
   with mcap_path.open("rb") as f:
     reader = make_reader(f, decoder_factories=[DecoderFactory()])
     summary = reader.get_summary()
@@ -356,18 +367,6 @@ def inspect_mcap_topics(mcap_path: Path) -> None:
         )
 
 
-def _extract_msg_time_ns(proto_msg: Any, fallback_log_time_ns: int) -> int:
-  """Extract timestamp in nanoseconds from proto_msg.timestamp.{seconds,nanos}."""
-  ts = getattr(proto_msg, "timestamp", None)
-  if ts is not None:
-    sec = getattr(ts, "seconds", 0)
-    nanos = getattr(ts, "nanos", 0)
-    total = int(sec) * 1_000_000_000 + int(nanos)
-    if total > 0:
-      return total
-  return fallback_log_time_ns
-
-
 def parse_annotations(
     annotation_mcap: Path,
     t0_ns: int,
@@ -379,9 +378,9 @@ def parse_annotations(
 
   with annotation_mcap.open("rb") as f:
     reader = make_reader(f, decoder_factories=[DecoderFactory()])
-    for _schema, channel, message, proto_msg in reader.iter_decoded_messages():
-      if channel.topic.lower() != "/subtask-annotation":
-        continue
+    for _schema, _channel, message, proto_msg in reader.iter_decoded_messages(
+        topics=["/subtask-annotation"]
+    ):
       msg_ns = _extract_msg_time_ns(proto_msg, message.log_time)
       rel_t = max(0.0, (msg_ns - t0_ns) / 1e9)
       data_str = _extract_text_field(proto_msg)
@@ -390,7 +389,6 @@ def parse_annotations(
 
   raw_events.sort(key=lambda x: x[0])
 
-  # Collapse consecutive identical annotations into contiguous (start, end, data).
   segments: list[SubtaskSegment] = []
   for t_sec, data_str in raw_events:
     if segments and segments[-1].data == data_str:
@@ -409,7 +407,6 @@ def parse_annotations(
 
 
 def _classify_camera_topic(topic: str) -> str | None:
-  """Map an MCAP camera topic name to 'top', 'left', or 'right'."""
   t = topic.lower()
   if "info" in t or "calib" in t or "depth" in t:
     return None
@@ -427,12 +424,14 @@ def _classify_camera_topic(topic: str) -> str | None:
 def _decode_camera_packets(
     packets: list[tuple[int, bytes, str]],
     target_times_ns: list[int],
+    out_width: int,
+    out_height: int,
+    keyframes_only: bool = False,
 ) -> list[np.ndarray]:
-  """Decode H.264/H.265/JPEG packets and sample frames at target_times_ns."""
-  if not packets:
+  """Stream-decode compressed packets, keeping only target frames resized."""
+  if not packets or not target_times_ns:
     return []
 
-  # Detect codec from format field (e.g. 'h264', 'h265'/'hevc', 'jpeg').
   fmt = packets[0][2].lower()
   if "265" in fmt or "hevc" in fmt:
     codec_name = "hevc"
@@ -446,62 +445,71 @@ def _decode_camera_packets(
     codec_name = "h264"
 
   codec = av.CodecContext.create(codec_name, "r")
-  decoded_frames: list[tuple[int, np.ndarray]] = []
+  # Single-threaded per worker process to avoid thread contention across cores.
+  codec.thread_count = 1
+  if codec_name in ("h264", "hevc"):
+    codec.skip_frame = "NONKEY" if keyframes_only else "NONREF"
+
+  sampled: list[np.ndarray] = []
+  t_idx = 0
+  n_targets = len(target_times_ns)
+  prev_ts: int | None = None
+  prev_frame: av.VideoFrame | None = None
+
+  def _to_resized_rgb(vframe: av.VideoFrame) -> np.ndarray:
+    return vframe.reformat(
+        width=out_width, height=out_height, format="rgb24"
+    ).to_ndarray(format="rgb24")
+
+  def _handle_frame(cur_ts: int, cur_frame: av.VideoFrame) -> None:
+    nonlocal t_idx, prev_ts, prev_frame
+    while t_idx < n_targets and cur_ts >= target_times_ns[t_idx]:
+      target = target_times_ns[t_idx]
+      if (
+          prev_frame is not None
+          and prev_ts is not None
+          and abs(prev_ts - target) <= abs(cur_ts - target)
+      ):
+        sampled.append(_to_resized_rgb(prev_frame))
+      else:
+        sampled.append(_to_resized_rgb(cur_frame))
+      t_idx += 1
+    prev_ts = cur_ts
+    prev_frame = cur_frame
 
   for ts_ns, payload, _fmt in packets:
+    if t_idx >= n_targets:
+      break
     packet = av.Packet(payload)
     packet.pts = ts_ns
     try:
       for frame in codec.decode(packet):
-        decoded_frames.append(
-            (frame.pts if frame.pts is not None else ts_ns, frame.to_ndarray(format="rgb24"))
-        )
+        cur_ts = frame.pts if frame.pts is not None else ts_ns
+        _handle_frame(cur_ts, frame)
     except av.AVError:
       continue
 
-  # Flush decoder
-  try:
-    for frame in codec.decode(None):
-      decoded_frames.append(
-          (
-              frame.pts if frame.pts is not None else packets[-1][0],
-              frame.to_ndarray(format="rgb24"),
-          )
-      )
-  except av.AVError:
-    pass
+  if t_idx < n_targets:
+    try:
+      for frame in codec.decode(None):
+        cur_ts = frame.pts if frame.pts is not None else packets[-1][0]
+        _handle_frame(cur_ts, frame)
+    except av.AVError:
+      pass
 
-  if not decoded_frames:
-    return []
+  if prev_frame is not None and t_idx < n_targets:
+    last_rgb = _to_resized_rgb(prev_frame)
+    while t_idx < n_targets:
+      sampled.append(last_rgb)
+      t_idx += 1
 
-  decoded_frames.sort(key=lambda x: x[0])
-  frame_ts = np.array([t for t, _ in decoded_frames], dtype=np.int64)
-
-  sampled: list[np.ndarray] = []
-  for t_target in target_times_ns:
-    idx = int(np.searchsorted(frame_ts, t_target))
-    if idx >= len(decoded_frames):
-      idx = len(decoded_frames) - 1
-    elif idx > 0 and abs(frame_ts[idx - 1] - t_target) < abs(
-        frame_ts[idx] - t_target
-    ):
-      idx -= 1
-    sampled.append(decoded_frames[idx][1])
   return sampled
 
 
-def _resize_rgb(img: np.ndarray, width: int, height: int) -> np.ndarray:
-  """Resize an RGB uint8 numpy array using PyAV/swscale."""
-  frame = av.VideoFrame.from_ndarray(img, format="rgb24")
-  resized = frame.reformat(width=width, height=height, format="rgb24")
-  return resized.to_ndarray(format="rgb24")
-
-
 def _write_mp4(frames: list[np.ndarray], out_path: Path, fps: float) -> None:
-  """Encode a list of RGB frames into an H.264 MP4 file."""
+  """Encode a list of RGB frames into a compact H.264 MP4 quickly."""
   out_path.parent.mkdir(parents=True, exist_ok=True)
   h, w, _ = frames[0].shape
-  # H.264 yuv420p requires even dimensions.
   w_even = w - (w % 2)
   h_even = h - (h % 2)
 
@@ -511,7 +519,7 @@ def _write_mp4(frames: list[np.ndarray], out_path: Path, fps: float) -> None:
     stream.width = w_even
     stream.height = h_even
     stream.pix_fmt = "yuv420p"
-    stream.options = {"crf": "23", "preset": "fast"}
+    stream.options = {"crf": "25", "preset": "ultrafast", "threads": "1"}
 
     for img in frames:
       if img.shape[0] != h_even or img.shape[1] != w_even:
@@ -532,22 +540,31 @@ def extract_tiled_video(
     max_frames: int,
     tile_width: int = 640,
     tile_height: int = 480,
+    keyframes_only: bool = False,
 ) -> tuple[int, float, list[np.ndarray], list[float]]:
-  """Extract synced 3-view composite video from episode.mcap.
-
-  Layout (tile_width x tile_height):
-    - Top half: top/exocentric camera
-    - Bottom-left: left wrist camera
-    - Bottom-right: right wrist camera
-
-  Returns: (t0_ns, duration_sec, composite_frames, frame_rel_times_sec)
-  """
+  """Extract synced 3-view composite video from episode.mcap (topic-filtered)."""
   cam_packets: dict[str, list[tuple[int, bytes, str]]] = defaultdict(list)
 
   with episode_mcap.open("rb") as f:
     reader = make_reader(f, decoder_factories=[DecoderFactory()])
-    for _schema, channel, message, proto_msg in reader.iter_decoded_messages():
-      cam_key = _classify_camera_topic(channel.topic)
+    summary = reader.get_summary()
+
+    # Pre-filter to ONLY the 3 camera topics so high-rate robot state/action
+    # messages are completely skipped at the MCAP chunk level.
+    topic_to_cam: dict[str, str] = {}
+    if summary and summary.channels:
+      for ch in summary.channels.values():
+        cam_key = _classify_camera_topic(ch.topic)
+        if cam_key is not None and cam_key not in topic_to_cam.values():
+          topic_to_cam[ch.topic] = cam_key
+
+    filter_topics = list(topic_to_cam.keys()) if topic_to_cam else None
+    for _schema, channel, message, proto_msg in reader.iter_decoded_messages(
+        topics=filter_topics
+    ):
+      cam_key = topic_to_cam.get(channel.topic) or _classify_camera_topic(
+          channel.topic
+      )
       if cam_key is None:
         continue
       payload = getattr(proto_msg, "data", None)
@@ -564,7 +581,6 @@ def extract_tiled_video(
   t1_ns = max(all_ts)
   duration_sec = max(0.1, (t1_ns - t0_ns) / 1e9)
 
-  # Dynamic frame budget: sample at `fps`, capped at `max_frames`.
   num_frames = min(max_frames, max(2, int(math.ceil(duration_sec * fps))))
   eff_fps = num_frames / duration_sec
   target_times_ns = [
@@ -573,179 +589,180 @@ def extract_tiled_video(
   ]
   frame_rel_times = [(t - t0_ns) / 1e9 for t in target_times_ns]
 
+  half_h = tile_height // 2
+  half_w = tile_width // 2
+
   decoded_views: dict[str, list[np.ndarray]] = {}
-  for cam_key, pkts in cam_packets.items():
+  for cam_key in list(cam_packets.keys()):
+    pkts = cam_packets.pop(cam_key)
     pkts.sort(key=lambda x: x[0])
-    frames = _decode_camera_packets(pkts, target_times_ns)
+    cam_w = tile_width if cam_key == "top" else half_w
+    frames = _decode_camera_packets(
+        pkts, target_times_ns, cam_w, half_h, keyframes_only=keyframes_only
+    )
+    del pkts
     if frames:
       decoded_views[cam_key] = frames
 
   if not decoded_views:
     raise RuntimeError(f"Failed to decode any camera frames in {episode_mcap}")
 
-  half_h = tile_height // 2
-  half_w = tile_width // 2
   blank_top = np.zeros((half_h, tile_width, 3), dtype=np.uint8)
   blank_wrist = np.zeros((half_h, half_w, 3), dtype=np.uint8)
 
   composite_frames: list[np.ndarray] = []
   for i in range(num_frames):
-    top_img = (
-        _resize_rgb(decoded_views["top"][i], tile_width, half_h)
-        if "top" in decoded_views
-        else blank_top
-    )
+    top_img = decoded_views["top"][i] if "top" in decoded_views else blank_top
     left_img = (
-        _resize_rgb(decoded_views["left"][i], half_w, half_h)
-        if "left" in decoded_views
-        else blank_wrist
+        decoded_views["left"][i] if "left" in decoded_views else blank_wrist
     )
     right_img = (
-        _resize_rgb(decoded_views["right"][i], half_w, half_h)
-        if "right" in decoded_views
-        else blank_wrist
+        decoded_views["right"][i] if "right" in decoded_views else blank_wrist
     )
     bottom = np.concatenate([left_img, right_img], axis=1)
     composite = np.concatenate([top_img, bottom], axis=0)
     composite_frames.append(composite)
 
+  del decoded_views
   _write_mp4(composite_frames, out_mp4, fps=max(1.0, eff_fps))
   return t0_ns, duration_sec, composite_frames, frame_rel_times
 
 
 # ---------------------------------------------------------------------------
-# 4. Build SFT / GRPO / Validation JSONL records
+# 4. Worker function (runs in ProcessPoolExecutor, cleans up raw MCAPs)
 # ---------------------------------------------------------------------------
 
 
-def process_single_episode(
+def _process_episode_worker(
     split: str,
     ep: EpisodeRef,
     is_unseen_task: bool,
-    args: argparse.Namespace,
-    raw_dir: Path,
-    videos_dir: Path,
-) -> list[dict[str, Any]]:
-  """Download, decode, and format one episode into JSONL record(s)."""
-  ep_mcap, ann_mcap = download_episode(
-      ep=ep,
-      repo_id=args.repo_id,
-      revision=args.revision,
-      raw_dir=raw_dir,
-      token=args.hf_token,
-  )
+    cfg: WorkerConfig,
+) -> tuple[str, list[dict[str, Any]], str | None]:
+  """Download to tmp_dir, tile MP4 into videos_dir, delete raw MCAPs."""
+  # Silence verbose libav warnings inside worker processes.
+  av.logging.set_level(av.logging.ERROR)
 
-  out_mp4 = videos_dir / split / f"{ep.episode_id}.mp4"
-  t0_ns, duration_sec, composite_frames, frame_times = extract_tiled_video(
-      episode_mcap=ep_mcap,
-      out_mp4=out_mp4,
-      fps=args.fps,
-      max_frames=args.max_frames,
-      tile_width=args.tile_width,
-      tile_height=args.tile_height,
-  )
+  videos_dir = Path(cfg.videos_dir)
+  ep_tmp_dir = Path(cfg.tmp_dir) / ep.episode_id
+  ep_tmp_dir.mkdir(parents=True, exist_ok=True)
 
-  segments = parse_annotations(
-      annotation_mcap=ann_mcap,
-      t0_ns=t0_ns,
-      duration_sec=duration_sec,
-  )
-  if not segments:
-    logger.warning("Skipping %s: no valid /subtask-annotation segments.", ep.episode_id)
-    return []
+  try:
+    ep_mcap, ann_mcap = download_episode(
+        ep=ep,
+        repo_id=cfg.repo_id,
+        revision=cfg.revision,
+        dest_dir=ep_tmp_dir,
+        token=cfg.hf_token,
+    )
 
-  solution_obj = {
-      "subtask-annotation": [s.to_dict() for s in segments],
-  }
-  solution_json = json.dumps(solution_obj, ensure_ascii=False)
-  user_prompt = EPISODE_USER_PROMPT.format(duration=duration_sec)
-  abs_video = str(out_mp4.resolve())
+    out_mp4 = videos_dir / split / f"{ep.episode_id}.mp4"
+    t0_ns, duration_sec, composite_frames, frame_times = extract_tiled_video(
+        episode_mcap=ep_mcap,
+        out_mp4=out_mp4,
+        fps=cfg.fps,
+        max_frames=cfg.max_frames,
+        tile_width=cfg.tile_width,
+        tile_height=cfg.tile_height,
+        keyframes_only=cfg.keyframes_only,
+    )
 
-  records: list[dict[str, Any]] = []
+    segments = parse_annotations(
+        annotation_mcap=ann_mcap,
+        t0_ns=t0_ns,
+        duration_sec=duration_sec,
+    )
+    if not segments:
+      if out_mp4.exists():
+        out_mp4.unlink()
+      return ep.episode_id, [], "no valid /subtask-annotation segments"
 
-  if split == "sft":
-    # 1) Full-episode dense timestamped captioning record
-    records.append({
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-            {"role": "assistant", "content": solution_json},
-        ],
-        "videos": [abs_video],
-        "metadata": {
-            "episode_id": ep.episode_id,
-            "task": ep.task,
-            "granularity": "episode",
-            "duration_sec": round(duration_sec, 2),
-        },
-    })
+    solution_obj = {
+        "subtask-annotation": [s.to_dict() for s in segments],
+    }
+    solution_json = json.dumps(solution_obj, ensure_ascii=False)
+    user_prompt = EPISODE_USER_PROMPT.format(duration=duration_sec)
+    abs_video = str(out_mp4.resolve())
 
-    # 2) Optional cropped subtask clip SFT records (dual-granularity training)
-    if args.include_clip_sft:
-      clip_indices = list(range(len(segments)))
-      if len(clip_indices) > args.max_clips_per_episode:
-        rng = random.Random(hash(ep.episode_id))
-        clip_indices = rng.sample(clip_indices, args.max_clips_per_episode)
+    records: list[dict[str, Any]] = []
 
-      for seg_idx in clip_indices:
-        seg = segments[seg_idx]
-        seg_frames = [
-            f
-            for f, t in zip(composite_frames, frame_times)
-            if seg.start <= t <= seg.end
-        ]
-        if len(seg_frames) < 2:
-          continue
-        clip_mp4 = (
-            videos_dir / "sft_clips" / f"{ep.episode_id}_seg{seg_idx:02d}.mp4"
-        )
-        _write_mp4(seg_frames, clip_mp4, fps=max(1.0, args.fps))
-        records.append({
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": CLIP_USER_PROMPT},
-                {"role": "assistant", "content": seg.data},
-            ],
-            "videos": [str(clip_mp4.resolve())],
-            "metadata": {
-                "episode_id": ep.episode_id,
-                "task": ep.task,
-                "granularity": "clip",
-                "start": round(seg.start, 2),
-                "end": round(seg.end, 2),
-            },
-        })
+    if split == "sft":
+      records.append({
+          "messages": [
+              {"role": "system", "content": SYSTEM_PROMPT},
+              {"role": "user", "content": user_prompt},
+              {"role": "assistant", "content": solution_json},
+          ],
+          "videos": [abs_video],
+          "metadata": {
+              "episode_id": ep.episode_id,
+              "task": ep.task,
+              "granularity": "episode",
+              "duration_sec": round(duration_sec, 2),
+          },
+      })
 
-  else:
-    # GRPO and Validation: prompt-only messages + structured `solution` for
-    # verifiable rewards (Temporal IoU + semantic match + JSON format).
-    records.append({
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        "videos": [abs_video],
-        "solution": solution_json,
-        "metadata": {
-            "episode_id": ep.episode_id,
-            "task": ep.task,
-            "is_unseen_task": is_unseen_task,
-            "duration_sec": round(duration_sec, 2),
-            "num_subtasks": len(segments),
-        },
-    })
+      if cfg.include_clip_sft:
+        clip_indices = list(range(len(segments)))
+        if len(clip_indices) > cfg.max_clips_per_episode:
+          rng = random.Random(hash(ep.episode_id))
+          clip_indices = rng.sample(clip_indices, cfg.max_clips_per_episode)
 
-  return records
+        for seg_idx in clip_indices:
+          seg = segments[seg_idx]
+          seg_frames = [
+              f
+              for f, t in zip(composite_frames, frame_times)
+              if seg.start <= t <= seg.end
+          ]
+          if len(seg_frames) < 2:
+            continue
+          clip_mp4 = (
+              videos_dir
+              / "sft_clips"
+              / f"{ep.episode_id}_seg{seg_idx:02d}.mp4"
+          )
+          _write_mp4(seg_frames, clip_mp4, fps=max(1.0, cfg.fps))
+          records.append({
+              "messages": [
+                  {"role": "system", "content": SYSTEM_PROMPT},
+                  {"role": "user", "content": CLIP_USER_PROMPT},
+                  {"role": "assistant", "content": seg.data},
+              ],
+              "videos": [str(clip_mp4.resolve())],
+              "metadata": {
+                  "episode_id": ep.episode_id,
+                  "task": ep.task,
+                  "granularity": "clip",
+                  "start": round(seg.start, 2),
+                  "end": round(seg.end, 2),
+              },
+          })
+    else:
+      records.append({
+          "messages": [
+              {"role": "system", "content": SYSTEM_PROMPT},
+              {"role": "user", "content": user_prompt},
+          ],
+          "videos": [abs_video],
+          "solution": solution_json,
+          "metadata": {
+              "episode_id": ep.episode_id,
+              "task": ep.task,
+              "is_unseen_task": is_unseen_task,
+              "duration_sec": round(duration_sec, 2),
+              "num_subtasks": len(segments),
+          },
+      })
 
+    return ep.episode_id, records, None
 
-def write_jsonl(path: Path, records: Iterable[dict[str, Any]]) -> int:
-  path.parent.mkdir(parents=True, exist_ok=True)
-  count = 0
-  with path.open("w", encoding="utf-8") as f:
-    for rec in records:
-      f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-      count += 1
-  return count
+  except Exception as exc:  # pylint: disable=broad-except
+    return ep.episode_id, [], str(exc)
+
+  finally:
+    if not cfg.keep_raw_mcap:
+      shutil.rmtree(ep_tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -754,6 +771,7 @@ def write_jsonl(path: Path, records: Iterable[dict[str, Any]]) -> int:
 
 
 def parse_args() -> argparse.Namespace:
+  default_workers = max(1, (os.cpu_count() or 4) - 2)
   p = argparse.ArgumentParser(
       description="Prepare SFT, GRPO, and Val Qwen3-VL datasets from ABC-130k."
   )
@@ -763,8 +781,22 @@ def parse_args() -> argparse.Namespace:
       default=OUTPUT_DIR_PREFIX,
       help=(
           "Local directory (always prefixed with /workspace/abc130k) for "
-          "downloaded MCAPs, tiled MP4s, and JSONLs."
+          "tiled MP4s and JSONLs."
       ),
+  )
+  p.add_argument(
+      "--tmp-dir",
+      type=Path,
+      default=Path(tempfile.gettempdir()) / "abc130k_raw_mcap",
+      help=(
+          "Fast local scratch dir for temporary .mcap downloads (deleted "
+          "immediately after each episode's MP4 is generated)."
+      ),
+  )
+  p.add_argument(
+      "--keep-raw-mcap",
+      action="store_true",
+      help="Keep downloaded raw .mcap files instead of deleting them.",
   )
   p.add_argument("--repo-id", default=DEFAULT_REPO_ID, help="HF dataset repo.")
   p.add_argument("--revision", default="main", help="HF repo revision.")
@@ -784,45 +816,23 @@ def parse_args() -> argparse.Namespace:
           "or scale (15k/3.5k/1k). Explicit count flags override the preset."
       ),
   )
-  p.add_argument(
-      "--sft-episodes",
-      type=int,
-      default=None,
-      help="Override SFT episode count from --tier.",
-  )
-  p.add_argument(
-      "--grpo-episodes",
-      type=int,
-      default=None,
-      help="Override GRPO episode count from --tier.",
-  )
-  p.add_argument(
-      "--val-episodes",
-      type=int,
-      default=None,
-      help="Override validation episode count from --tier.",
-  )
-  p.add_argument(
-      "--holdout-val-tasks",
-      type=int,
-      default=None,
-      help="Override number of unseen tasks held out exclusively for validation.",
-  )
+  p.add_argument("--sft-episodes", type=int, default=None)
+  p.add_argument("--grpo-episodes", type=int, default=None)
+  p.add_argument("--val-episodes", type=int, default=None)
+  p.add_argument("--holdout-val-tasks", type=int, default=None)
   p.add_argument("--seed", type=int, default=42)
-  p.add_argument(
-      "--fps",
-      type=float,
-      default=2.0,
-      help="Target sampling FPS for tiled videos.",
-  )
-  p.add_argument(
-      "--max-frames",
-      type=int,
-      default=64,
-      help="Max frames per episode video.",
-  )
+  p.add_argument("--fps", type=float, default=2.0)
+  p.add_argument("--max-frames", type=int, default=64)
   p.add_argument("--tile-width", type=int, default=640)
   p.add_argument("--tile-height", type=int, default=480)
+  p.add_argument(
+      "--keyframes-only",
+      action="store_true",
+      help=(
+          "Decode only H.264/H.265 keyframes (~5-10x faster decode; effective "
+          "temporal resolution equals the video's keyframe/GOP rate, ~1 FPS)."
+      ),
+  )
   p.add_argument(
       "--include-clip-sft",
       action=argparse.BooleanOptionalAction,
@@ -832,13 +842,13 @@ def parse_args() -> argparse.Namespace:
           "(default: enabled; pass --no-include-clip-sft to disable)."
       ),
   )
+  p.add_argument("--max-clips-per-episode", type=int, default=None)
   p.add_argument(
-      "--max-clips-per-episode",
+      "--num-workers",
       type=int,
-      default=None,
-      help="Override max cropped clip SFT samples per episode from --tier.",
+      default=default_workers,
+      help=f"Parallel worker processes (default: {default_workers}).",
   )
-  p.add_argument("--num-workers", type=int, default=8)
   p.add_argument(
       "--inspect-only",
       action="store_true",
@@ -853,21 +863,43 @@ def parse_args() -> argparse.Namespace:
 
 
 def _resolve_output_dir(output_dir: Path) -> Path:
-  """Ensure output_dir is prefixed with /workspace/abc130k."""
   if output_dir == OUTPUT_DIR_PREFIX or OUTPUT_DIR_PREFIX in output_dir.parents:
     return output_dir
   rel = str(output_dir).lstrip("/")
   return OUTPUT_DIR_PREFIX / rel if rel else OUTPUT_DIR_PREFIX
 
 
+def _load_existing_episode_ids(jsonl_path: Path) -> set[str]:
+  """Load already-processed episode_ids from an existing JSONL for resume."""
+  done: set[str] = set()
+  if not jsonl_path.exists():
+    return done
+  with jsonl_path.open("r", encoding="utf-8") as f:
+    for line in f:
+      try:
+        rec = json.loads(line)
+        ep_id = rec.get("metadata", {}).get("episode_id")
+        if ep_id:
+          done.add(ep_id)
+      except json.JSONDecodeError:
+        continue
+  return done
+
+
 def main() -> None:
   args = parse_args()
   args.output_dir = _resolve_output_dir(args.output_dir)
-  logger.info("Using output directory: %s", args.output_dir)
-  raw_dir = args.output_dir / "raw_mcap"
+  logger.info(
+      "Output dir: %s | Temp MCAP dir: %s | Workers: %d (processes)",
+      args.output_dir,
+      args.tmp_dir,
+      args.num_workers,
+  )
   videos_dir = args.output_dir / "videos"
   datasets_dir = args.output_dir / "datasets"
   args.output_dir.mkdir(parents=True, exist_ok=True)
+  datasets_dir.mkdir(parents=True, exist_ok=True)
+  args.tmp_dir.mkdir(parents=True, exist_ok=True)
 
   annotated = discover_annotated_episodes(
       repo_id=args.repo_id,
@@ -881,11 +913,14 @@ def main() -> None:
   if args.inspect_only:
     ep = annotated[0]
     logger.info("Inspecting first annotated episode: %s", ep)
+    ep_tmp = args.tmp_dir / ep.episode_id
     ep_mcap, ann_mcap = download_episode(
-        ep, args.repo_id, args.revision, raw_dir, args.hf_token
+        ep, args.repo_id, args.revision, ep_tmp, args.hf_token
     )
     inspect_mcap_topics(ep_mcap)
     inspect_mcap_topics(ann_mcap)
+    if not args.keep_raw_mcap:
+      shutil.rmtree(ep_tmp, ignore_errors=True)
     return
 
   splits = split_episodes(
@@ -897,7 +932,6 @@ def main() -> None:
       seed=args.seed,
   )
 
-  # Save deterministic split manifest for reproducibility.
   manifest = {
       split: [
           {"episode_id": ep.episode_id, "task": ep.task, "unseen_task": unseen}
@@ -909,22 +943,50 @@ def main() -> None:
       json.dumps(manifest, indent=2), encoding="utf-8"
   )
 
-  for split_name in ("sft", "grpo", "val"):
-    items = splits[split_name]
-    all_records: list[dict[str, Any]] = []
-    failed = 0
+  cfg = WorkerConfig(
+      repo_id=args.repo_id,
+      revision=args.revision,
+      hf_token=args.hf_token,
+      fps=args.fps,
+      max_frames=args.max_frames,
+      tile_width=args.tile_width,
+      tile_height=args.tile_height,
+      include_clip_sft=args.include_clip_sft,
+      max_clips_per_episode=args.max_clips_per_episode,
+      keyframes_only=args.keyframes_only,
+      keep_raw_mcap=args.keep_raw_mcap,
+      tmp_dir=str(args.tmp_dir),
+      videos_dir=str(videos_dir),
+  )
 
-    with ThreadPoolExecutor(max_workers=args.num_workers) as pool:
+  for split_name in ("sft", "grpo", "val"):
+    out_jsonl = datasets_dir / f"{split_name}.jsonl"
+    done_ids = _load_existing_episode_ids(out_jsonl)
+    items = [
+        (ep, unseen)
+        for ep, unseen in splits[split_name]
+        if ep.episode_id not in done_ids
+    ]
+    if done_ids:
+      logger.info(
+          "Resuming %s: %d already done, %d remaining.",
+          split_name,
+          len(done_ids),
+          len(items),
+      )
+    if not items:
+      continue
+
+    written = 0
+    failed = 0
+    with (
+        out_jsonl.open("a", encoding="utf-8") as fout,
+        ProcessPoolExecutor(max_workers=args.num_workers) as pool,
+    ):
       futures = {
-          pool.submit(
-              process_single_episode,
-              split_name,
-              ep,
-              unseen,
-              args,
-              raw_dir,
-              videos_dir,
-          ): ep.episode_id
+          pool.submit(_process_episode_worker, split_name, ep, unseen, cfg): (
+              ep.episode_id
+          )
           for ep, unseen in items
       }
       for fut in tqdm(
@@ -932,18 +994,20 @@ def main() -> None:
           total=len(futures),
           desc=f"Building {split_name}",
       ):
-        ep_id = futures[fut]
-        try:
-          all_records.extend(fut.result())
-        except Exception as exc:  # pylint: disable=broad-except
+        ep_id, records, err = fut.result()
+        if err is not None:
           failed += 1
-          logger.warning("Failed episode %s: %s", ep_id, exc)
+          logger.warning("Failed episode %s: %s", ep_id, err)
+          continue
+        for rec in records:
+          fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+          written += 1
+        fout.flush()
 
-    out_jsonl = datasets_dir / f"{split_name}.jsonl"
-    n_written = write_jsonl(out_jsonl, all_records)
     logger.info(
-        "Wrote %d records to %s (%d episodes failed).",
-        n_written,
+        "Split %s: appended %d records to %s (%d failed).",
+        split_name,
+        written,
         out_jsonl,
         failed,
     )
