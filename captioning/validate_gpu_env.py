@@ -13,6 +13,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -48,11 +49,13 @@ def check_gpus() -> None:
   print("  OK: GPU hardware check passed.")
 
 
-def check_ml_stack() -> None:
-  print("\n[2/4] Verifying ms-swift, vllm, flash-attn, transformers (Qwen3-VL), and video backends...")
+def check_ml_stack(model_id: str) -> None:
+  print("\n[2/4] Verifying ms-swift, vllm, flash-attn, torchcodec, and model config...")
   required = (
       "swift",
       "vllm",
+      "flash_attn",
+      "torchcodec",
       "qwen_vl_utils",
       "av",
       "peft",
@@ -64,20 +67,16 @@ def check_ml_stack() -> None:
     ver = getattr(mod, "__version__", "installed")
     print(f"  OK: {pkg} ({ver})")
 
-  try:
-    import flash_attn
-    print(f"  OK: flash_attn ({getattr(flash_attn, '__version__', 'installed')})")
-  except ImportError:
-    print("  INFO: flash_attn not installed (PyTorch SDPA will be used)")
-
+  print(f"  VIDEO_READER: {os.environ.get('FORCE_QWENVL_VIDEO_READER')}")
   try:
     import decord  # noqa: F401
-    print("  OK: decord (optional)")
+    print("  WARNING: decord is still installed; uninstall it to avoid video deadlocks.", file=sys.stderr)
   except ImportError:
-    print("  INFO: decord not installed (PyAV will be used)")
+    print("  OK: decord not installed (using torchcodec)")
 
-  from transformers import Qwen3VLForConditionalGeneration  # noqa: F401
-  print("  OK: transformers supports Qwen3VLForConditionalGeneration")
+  from transformers import AutoConfig
+  cfg = AutoConfig.from_pretrained(model_id)
+  print(f"  OK: {model_id} config loaded (model_type={cfg.model_type})")
 
   assert shutil.which("swift") is not None, "'swift' CLI not found on PATH!"
   print("  OK: swift CLI reachable")
@@ -166,20 +165,13 @@ def main() -> None:
   parser = argparse.ArgumentParser(
       description="Validate GPU env, ms-swift/vLLM stack, rewards, and datasets."
   )
-  parser.add_argument(
-      "--workspace-dir",
-      type=Path,
-      default=Path("/workspace/abc130k"),
-  )
-  parser.add_argument(
-      "--rewards-py",
-      type=Path,
-      default=script_dir / "abc_rewards.py",
-  )
+  parser.add_argument("--workspace-dir", type=Path, default=Path("/workspace/abc130k"))
+  parser.add_argument("--rewards-py", type=Path, default=script_dir / "abc_rewards.py")
+  parser.add_argument("--model-id", default="Qwen/Qwen3-VL-8B-Instruct")
   args = parser.parse_args()
 
   check_gpus()
-  check_ml_stack()
+  check_ml_stack(args.model_id)
   check_rewards(args.rewards_py)
   check_datasets(args.workspace_dir / "datasets")
 

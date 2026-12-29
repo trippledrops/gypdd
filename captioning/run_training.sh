@@ -25,6 +25,9 @@ if [[ -f "${VENV_DIR}/bin/activate" ]]; then
   source "${VENV_DIR}/bin/activate"
 fi
 
+export FORCE_QWENVL_VIDEO_READER=torchcodec
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 # Auto-select attention backend: flash_attn if installed, otherwise PyTorch SDPA.
 if [[ -z "${ATTN_IMPL:-}" ]]; then
   if python3 -c "import flash_attn" >/dev/null 2>&1; then
