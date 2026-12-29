@@ -30,7 +30,8 @@ echo "============================================================"
 if [[ "${SKIP_INSTALL}" != "1" ]]; then
   if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
     echo "Installing system dependencies (ffmpeg, git, tmux, ninja-build)..."
-    apt-get update && apt-get install -y ffmpeg git tmux ninja-build
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg git tmux ninja-build
   fi
 fi
 
@@ -41,8 +42,10 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 if [[ -f "${HOME}/.local/bin/env" ]]; then
+  set +u
   # shellcheck disable=SC1091
   source "${HOME}/.local/bin/env"
+  set -u
 fi
 
 # 3. Create/activate clean isolated Python 3.12 venv (NO --system-site-packages,
@@ -55,8 +58,10 @@ if [[ ! -d "${VENV_DIR}" ]]; then
   echo "Creating isolated Python 3.12 venv at ${VENV_DIR}..."
   uv venv "${VENV_DIR}" --python 3.12 --seed
 fi
+set +u
 # shellcheck disable=SC1091
 source "${VENV_DIR}/bin/activate"
+set -u
 echo "Active python: $(which python3) ($(python3 --version)) | uv $(uv --version)"
 
 # 4. Install proven cu130 stack with strict torch constraint.
@@ -66,7 +71,7 @@ if [[ "${SKIP_INSTALL}" != "1" ]]; then
   uv pip install "vllm==0.33.0" --torch-backend=cu130
 
   # Pin exact torch version so no later package silently upgrades/downgrades it.
-  python3 -c 'import torch; print(f"torch=={torch.__version__.split(\"+\")[0]}")' > /tmp/torch-constraint.txt
+  python3 -c 'import torch; print("torch==" + torch.__version__.split("+")[0])' > /tmp/torch-constraint.txt
   echo "Pinned torch constraint: $(cat /tmp/torch-constraint.txt)"
 
   echo "Installing ms-swift, transformers, qwen-vl-utils, and training deps..."
@@ -75,6 +80,7 @@ if [[ "${SKIP_INSTALL}" != "1" ]]; then
     "transformers>=5.17,<5.21" \
     "qwen-vl-utils>=0.0.14" \
     av \
+    tensorboard \
     peft \
     liger-kernel \
     deepspeed \

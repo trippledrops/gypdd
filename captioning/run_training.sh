@@ -14,6 +14,7 @@ WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/abc130k}"
 VENV_DIR="${VENV_DIR:-/workspace/venv}"
 DATASETS_DIR="${WORKSPACE_DIR}/datasets"
 CKPT_DIR="${WORKSPACE_DIR}/ckpt"
+TB_DIR="${TB_DIR:-${WORKSPACE_DIR}/tensorboard}"
 REWARDS_PY="${REWARDS_PY:-${SCRIPT_DIR}/abc_rewards.py}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
 ROLLOUT_PORT="${ROLLOUT_PORT:-8000}"
@@ -21,8 +22,10 @@ SKIP_SFT="${SKIP_SFT:-0}"
 SKIP_GRPO="${SKIP_GRPO:-0}"
 
 if [[ -f "${VENV_DIR}/bin/activate" ]]; then
+  set +u
   # shellcheck disable=SC1091
   source "${VENV_DIR}/bin/activate"
+  set -u
 fi
 
 export FORCE_QWENVL_VIDEO_READER=torchcodec
@@ -59,7 +62,9 @@ find_latest_ckpt() {
   echo "${ckpt}"
 }
 
-mkdir -p "${CKPT_DIR}"
+mkdir -p "${CKPT_DIR}" "${TB_DIR}"
+echo "TensorBoard logs: ${TB_DIR}"
+echo "  View with: tensorboard --logdir ${TB_DIR} --host 0.0.0.0 --port 6006"
 
 # ------------------------------------------------------------------
 # Stage 1: LoRA SFT (Both GPUs — DDP) + Merge
@@ -97,9 +102,14 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
     --warmup_ratio 0.05 \
     --max_length 8192 \
     --gradient_checkpointing true \
-    --save_steps 500 \
-    --eval_steps 500 \
-    --save_total_limit 2 \
+    --save_strategy steps \
+    --save_steps 100 \
+    --eval_strategy steps \
+    --eval_steps 100 \
+    --logging_steps 10 \
+    --report_to tensorboard \
+    --logging_dir "${TB_DIR}/sft" \
+    --save_total_limit 3 \
     --add_version false \
     --output_dir "${CKPT_DIR}/sft_lora"
 
@@ -118,6 +128,11 @@ fi
 # Stage 2: LoRA GRPO (GPU 0 = vLLM Rollout, GPU 1 = Trainer) + Merge
 # ------------------------------------------------------------------
 if [[ "${SKIP_GRPO}" != "1" ]]; then
+  NUM_GPUS="$(nvidia-smi -L | wc -l)"
+  if [[ "${NUM_GPUS}" -lt 2 ]]; then
+    echo "ERROR: Stage 2 GRPO requires >=2 GPUs (GPU 0 rollout + GPU 1 trainer), found ${NUM_GPUS}." >&2
+    exit 1
+  fi
   echo "============================================================"
   echo " Stage 2: LoRA GRPO (GPU 0 rollout, GPU 1 trainer)"
   echo "============================================================"
@@ -147,7 +162,8 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
       tail -n 40 "${ROLLOUT_LOG}" >&2
       exit 1
     fi
-    if curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/v1/models" >/dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/health/" >/dev/null 2>&1 \
+      || curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/health" >/dev/null 2>&1; then
       READY=1
       break
     fi
@@ -170,7 +186,6 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --freeze_vit true \
     --freeze_aligner true \
     --dataset "${DATASETS_DIR}/grpo.jsonl" \
-    --val_dataset "${DATASETS_DIR}/val.jsonl" \
     --use_vllm true \
     --vllm_mode server \
     --vllm_server_host 127.0.0.1 \
@@ -190,6 +205,9 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --beta 0.04 \
     --gradient_checkpointing true \
     --save_steps 200 \
+    --logging_steps 5 \
+    --report_to tensorboard \
+    --logging_dir "${TB_DIR}/grpo" \
     --save_total_limit 2 \
     --add_version false \
     --output_dir "${CKPT_DIR}/grpo_lora"
