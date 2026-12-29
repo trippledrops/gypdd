@@ -1,85 +1,210 @@
-# Phase C — Stage 1: LoRA SFT (Both GPUs — DDP)
+#!/usr/bin/env bash
+# End-to-end Qwen3-VL-8B fine-tuning pipeline (LoRA SFT -> Merge -> LoRA GRPO
+# -> Merge -> Validation Inference) on ABC-130k for a 2x H100 80GB RunPod pod.
+#
+# Usage:
+#   bash run_training.sh
+#   SKIP_SFT=1 bash run_training.sh    # Resume from Stage 2 (GRPO)
+#   SKIP_GRPO=1 bash run_training.sh   # Run SFT + merge only
 
-CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 swift sft \
-  --model Qwen/Qwen3-VL-8B-Instruct \
-  --train_type lora \
-  --lora_rank 32 \
-  --lora_alpha 64 \
-  --target_modules all-linear \
-  --freeze_vit true \
-  --freeze_aligner false \
-  --dataset /workspace/abc130k/datasets/sft.jsonl \
-  --val_dataset /workspace/abc130k/datasets/val.jsonl \
-  --torch_dtype bfloat16 \
-  --attn_impl flash_attn \
-  --num_train_epochs 2 \
-  --per_device_train_batch_size 1 \
-  --gradient_accumulation_steps 8 \
-  --learning_rate 1e-4 \
-  --warmup_ratio 0.05 \
-  --max_length 8192 \
-  --gradient_checkpointing true \
-  --save_steps 500 \
-  --eval_steps 500 \
-  --output_dir /workspace/abc130k/ckpt/sft_lora
+set -euo pipefail
 
-## Merge SFT LoRA into a Standalone Checkpoint
-# Replace checkpoint-XXXX with your best checkpoint folder
-swift export \
-  --adapters /workspace/abc130k/ckpt/sft_lora/checkpoint-XXXX \
-  --merge_lora true \
-  --output_dir /workspace/abc130k/ckpt/sft_merged
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/abc130k}"
+VENV_DIR="${VENV_DIR:-/workspace/venv}"
+DATASETS_DIR="${WORKSPACE_DIR}/datasets"
+CKPT_DIR="${WORKSPACE_DIR}/ckpt"
+REWARDS_PY="${REWARDS_PY:-${SCRIPT_DIR}/abc_rewards.py}"
+MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
+ROLLOUT_PORT="${ROLLOUT_PORT:-8000}"
+SKIP_SFT="${SKIP_SFT:-0}"
+SKIP_GRPO="${SKIP_GRPO:-0}"
 
-# Phase D — Stage 2: LoRA GRPO (GPU 0 = vLLM Rollout, GPU 1 = Trainer)
-# Terminal 1 — Launch vLLM rollout server on GPU 0:
-CUDA_VISIBLE_DEVICES=0 swift rollout \
-  --model /workspace/abc130k/ckpt/sft_merged \
-  --vllm_tensor_parallel_size 1 \
-  --vllm_gpu_memory_utilization 0.85 \
-  --host 127.0.0.1 \
-  --port 8000
+if [[ -f "${VENV_DIR}/bin/activate" ]]; then
+  # shellcheck disable=SC1091
+  source "${VENV_DIR}/bin/activate"
+fi
 
-# Terminal 2 — Launch LoRA GRPO trainer on GPU 1:
-CUDA_VISIBLE_DEVICES=1 swift rlhf \
-  --rlhf_type grpo \
-  --model /workspace/abc130k/ckpt/sft_merged \
-  --train_type lora \
-  --lora_rank 32 \
-  --lora_alpha 64 \
-  --target_modules all-linear \
-  --freeze_vit true \
-  --freeze_aligner true \
-  --dataset /workspace/abc130k/datasets/grpo.jsonl \
-  --val_dataset /workspace/abc130k/datasets/val.jsonl \
-  --use_vllm true \
-  --vllm_mode server \
-  --vllm_server_host 127.0.0.1 \
-  --vllm_server_port 8000 \
-  --vllm_server_timeout 240 \
-  --external_plugins /workspace/abc130k/abc_rewards.py \
-  --reward_funcs abc_format abc_temporal_iou abc_semantic \
-  --num_generations 4 \
-  --max_completion_length 1024 \
-  --torch_dtype bfloat16 \
-  --attn_impl flash_attn \
-  --num_train_epochs 1 \
-  --per_device_train_batch_size 1 \
-  --gradient_accumulation_steps 8 \
-  --learning_rate 1e-5 \
-  --beta 0.04 \
-  --gradient_checkpointing true \
-  --save_steps 200 \
-  --output_dir /workspace/abc130k/ckpt/grpo_lora
+ROLLOUT_PID=""
+cleanup() {
+  if [[ -n "${ROLLOUT_PID}" ]] && kill -0 "${ROLLOUT_PID}" 2>/dev/null; then
+    echo "Stopping vLLM rollout server (PID ${ROLLOUT_PID})..."
+    kill "${ROLLOUT_PID}" 2>/dev/null || true
+    wait "${ROLLOUT_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 
-# Phase E — Merge Final Model & Run Validation Inference
-swift export \
-  --adapters /workspace/abc130k/ckpt/grpo_lora/checkpoint-XXXX \
-  --merge_lora true \
-  --output_dir /workspace/abc130k/ckpt/final_merged
+find_latest_ckpt() {
+  local dir="$1"
+  local ckpt
+  ckpt="$(ls -td "${dir}"/checkpoint-* 2>/dev/null | head -n 1 || true)"
+  if [[ -z "${ckpt}" ]]; then
+    echo "ERROR: No checkpoint-* found under ${dir}" >&2
+    exit 1
+  fi
+  echo "${ckpt}"
+}
 
+mkdir -p "${CKPT_DIR}"
+
+# ------------------------------------------------------------------
+# Stage 1: LoRA SFT (Both GPUs — DDP) + Merge
+# ------------------------------------------------------------------
+if [[ "${SKIP_SFT}" != "1" ]]; then
+  echo "============================================================"
+  echo " Stage 1: LoRA SFT (2x GPU DDP)"
+  echo "============================================================"
+  CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 swift sft \
+    --model "${MODEL_ID}" \
+    --train_type lora \
+    --lora_rank 32 \
+    --lora_alpha 64 \
+    --target_modules all-linear \
+    --freeze_vit true \
+    --freeze_aligner false \
+    --dataset "${DATASETS_DIR}/sft.jsonl" \
+    --split_dataset_ratio 0.05 \
+    --torch_dtype bfloat16 \
+    --attn_impl flash_attn \
+    --num_train_epochs 2 \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 8 \
+    --learning_rate 1e-4 \
+    --warmup_ratio 0.05 \
+    --max_length 8192 \
+    --gradient_checkpointing true \
+    --save_steps 500 \
+    --eval_steps 500 \
+    --save_total_limit 2 \
+    --add_version false \
+    --output_dir "${CKPT_DIR}/sft_lora"
+
+  SFT_CKPT="$(find_latest_ckpt "${CKPT_DIR}/sft_lora")"
+  echo "Merging SFT LoRA checkpoint: ${SFT_CKPT} -> ${CKPT_DIR}/sft_merged"
+  rm -rf "${CKPT_DIR}/sft_merged"
+  CUDA_VISIBLE_DEVICES=0 swift export \
+    --adapters "${SFT_CKPT}" \
+    --merge_lora true \
+    --output_dir "${CKPT_DIR}/sft_merged"
+else
+  echo "Skipping Stage 1 (SKIP_SFT=1). Expecting ${CKPT_DIR}/sft_merged."
+fi
+
+# ------------------------------------------------------------------
+# Stage 2: LoRA GRPO (GPU 0 = vLLM Rollout, GPU 1 = Trainer) + Merge
+# ------------------------------------------------------------------
+if [[ "${SKIP_GRPO}" != "1" ]]; then
+  echo "============================================================"
+  echo " Stage 2: LoRA GRPO (GPU 0 rollout, GPU 1 trainer)"
+  echo "============================================================"
+  if [[ ! -f "${REWARDS_PY}" ]]; then
+    echo "ERROR: Missing reward plugin ${REWARDS_PY}" >&2
+    exit 1
+  fi
+
+  ROLLOUT_LOG="${WORKSPACE_DIR}/rollout.log"
+  echo "Launching vLLM rollout server on GPU 0 (port ${ROLLOUT_PORT})..."
+  CUDA_VISIBLE_DEVICES=0 swift rollout \
+    --model "${CKPT_DIR}/sft_merged" \
+    --vllm_tensor_parallel_size 1 \
+    --vllm_gpu_memory_utilization 0.85 \
+    --vllm_max_model_len 16384 \
+    --vllm_limit_mm_per_prompt '{"video": 1}' \
+    --host 127.0.0.1 \
+    --port "${ROLLOUT_PORT}" \
+    > "${ROLLOUT_LOG}" 2>&1 &
+  ROLLOUT_PID=$!
+
+  echo "Waiting for vLLM rollout server (log: ${ROLLOUT_LOG})..."
+  READY=0
+  for _ in $(seq 1 150); do
+    if ! kill -0 "${ROLLOUT_PID}" 2>/dev/null; then
+      echo "ERROR: vLLM rollout server exited early. Last 40 lines of ${ROLLOUT_LOG}:" >&2
+      tail -n 40 "${ROLLOUT_LOG}" >&2
+      exit 1
+    fi
+    if curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/v1/models" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 2
+  done
+  if [[ "${READY}" != "1" ]]; then
+    echo "ERROR: vLLM rollout server timed out after 300s." >&2
+    tail -n 40 "${ROLLOUT_LOG}" >&2
+    exit 1
+  fi
+  echo "vLLM rollout server is READY (PID ${ROLLOUT_PID})."
+
+  CUDA_VISIBLE_DEVICES=1 swift rlhf \
+    --rlhf_type grpo \
+    --model "${CKPT_DIR}/sft_merged" \
+    --train_type lora \
+    --lora_rank 32 \
+    --lora_alpha 64 \
+    --target_modules all-linear \
+    --freeze_vit true \
+    --freeze_aligner true \
+    --dataset "${DATASETS_DIR}/grpo.jsonl" \
+    --val_dataset "${DATASETS_DIR}/val.jsonl" \
+    --use_vllm true \
+    --vllm_mode server \
+    --vllm_server_host 127.0.0.1 \
+    --vllm_server_port "${ROLLOUT_PORT}" \
+    --vllm_server_timeout 240 \
+    --external_plugins "${REWARDS_PY}" \
+    --reward_funcs abc_format abc_temporal_iou abc_semantic \
+    --reward_weights 0.2 0.4 0.4 \
+    --num_generations 4 \
+    --max_completion_length 1024 \
+    --torch_dtype bfloat16 \
+    --attn_impl flash_attn \
+    --num_train_epochs 1 \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 8 \
+    --learning_rate 1e-5 \
+    --beta 0.04 \
+    --gradient_checkpointing true \
+    --save_steps 200 \
+    --save_total_limit 2 \
+    --add_version false \
+    --output_dir "${CKPT_DIR}/grpo_lora"
+
+  # Free GPU 0 before final merge & validation inference.
+  cleanup
+  ROLLOUT_PID=""
+
+  GRPO_CKPT="$(find_latest_ckpt "${CKPT_DIR}/grpo_lora")"
+  echo "Merging GRPO LoRA checkpoint: ${GRPO_CKPT} -> ${CKPT_DIR}/final_merged"
+  rm -rf "${CKPT_DIR}/final_merged"
+  CUDA_VISIBLE_DEVICES=0 swift export \
+    --adapters "${GRPO_CKPT}" \
+    --merge_lora true \
+    --output_dir "${CKPT_DIR}/final_merged"
+else
+  echo "Skipping Stage 2 (SKIP_GRPO=1)."
+fi
+
+# ------------------------------------------------------------------
+# Stage 3: Validation Inference (GPU 0 via vLLM)
+# ------------------------------------------------------------------
+EVAL_MODEL="${CKPT_DIR}/final_merged"
+if [[ ! -d "${EVAL_MODEL}" ]]; then
+  EVAL_MODEL="${CKPT_DIR}/sft_merged"
+fi
+
+echo "============================================================"
+echo " Stage 3: Validation Inference (${EVAL_MODEL})"
+echo "============================================================"
 CUDA_VISIBLE_DEVICES=0 swift infer \
-  --model /workspace/abc130k/ckpt/final_merged \
-  --val_dataset /workspace/abc130k/datasets/val.jsonl \
+  --model "${EVAL_MODEL}" \
+  --val_dataset "${DATASETS_DIR}/val.jsonl" \
   --infer_backend vllm \
+  --vllm_max_model_len 16384 \
+  --vllm_limit_mm_per_prompt '{"video": 1}' \
   --max_new_tokens 1024 \
-  --result_path /workspace/abc130k/val_predictions.jsonl
+  --result_path "${WORKSPACE_DIR}/val_predictions.jsonl"
+
+echo "Done! Predictions saved to ${WORKSPACE_DIR}/val_predictions.jsonl"
+
