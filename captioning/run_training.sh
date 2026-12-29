@@ -25,6 +25,16 @@ if [[ -f "${VENV_DIR}/bin/activate" ]]; then
   source "${VENV_DIR}/bin/activate"
 fi
 
+# Auto-select attention backend: flash_attn if installed, otherwise PyTorch SDPA.
+if [[ -z "${ATTN_IMPL:-}" ]]; then
+  if python3 -c "import flash_attn" >/dev/null 2>&1; then
+    ATTN_IMPL="flash_attn"
+  else
+    ATTN_IMPL="sdpa"
+  fi
+fi
+echo "Using attention implementation: ${ATTN_IMPL}"
+
 ROLLOUT_PID=""
 cleanup() {
   if [[ -n "${ROLLOUT_PID}" ]] && kill -0 "${ROLLOUT_PID}" 2>/dev/null; then
@@ -52,10 +62,20 @@ mkdir -p "${CKPT_DIR}"
 # Stage 1: LoRA SFT (Both GPUs — DDP) + Merge
 # ------------------------------------------------------------------
 if [[ "${SKIP_SFT}" != "1" ]]; then
+  NUM_GPUS="$(nvidia-smi -L | wc -l)"
+  if [[ "${NUM_GPUS}" -ge 2 ]]; then
+    SFT_DEVICES="0,1"
+    SFT_NPROC=2
+    SFT_GRAD_ACCUM=8
+  else
+    SFT_DEVICES="0"
+    SFT_NPROC=1
+    SFT_GRAD_ACCUM=16
+  fi
   echo "============================================================"
-  echo " Stage 1: LoRA SFT (2x GPU DDP)"
+  echo " Stage 1: LoRA SFT (${SFT_NPROC}x GPU, attn=${ATTN_IMPL})"
   echo "============================================================"
-  CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 swift sft \
+  CUDA_VISIBLE_DEVICES="${SFT_DEVICES}" NPROC_PER_NODE="${SFT_NPROC}" swift sft \
     --model "${MODEL_ID}" \
     --train_type lora \
     --lora_rank 32 \
@@ -66,10 +86,10 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
     --dataset "${DATASETS_DIR}/sft.jsonl" \
     --split_dataset_ratio 0.05 \
     --torch_dtype bfloat16 \
-    --attn_impl flash_attn \
+    --attn_impl "${ATTN_IMPL}" \
     --num_train_epochs 2 \
     --per_device_train_batch_size 1 \
-    --gradient_accumulation_steps 8 \
+    --gradient_accumulation_steps "${SFT_GRAD_ACCUM}" \
     --learning_rate 1e-4 \
     --warmup_ratio 0.05 \
     --max_length 8192 \
@@ -159,7 +179,7 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --num_generations 4 \
     --max_completion_length 1024 \
     --torch_dtype bfloat16 \
-    --attn_impl flash_attn \
+    --attn_impl "${ATTN_IMPL}" \
     --num_train_epochs 1 \
     --per_device_train_batch_size 1 \
     --gradient_accumulation_steps 8 \
