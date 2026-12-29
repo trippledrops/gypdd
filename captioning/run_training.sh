@@ -85,7 +85,7 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
   echo "============================================================"
   CUDA_VISIBLE_DEVICES="${SFT_DEVICES}" NPROC_PER_NODE="${SFT_NPROC}" swift sft \
     --model "${MODEL_ID}" \
-    --train_type lora \
+    --tuner_type lora \
     --lora_rank 32 \
     --lora_alpha 64 \
     --target_modules all-linear \
@@ -179,7 +179,7 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
   CUDA_VISIBLE_DEVICES=1 swift rlhf \
     --rlhf_type grpo \
     --model "${CKPT_DIR}/sft_merged" \
-    --train_type lora \
+    --tuner_type lora \
     --lora_rank 32 \
     --lora_alpha 64 \
     --target_modules all-linear \
