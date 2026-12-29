@@ -53,7 +53,6 @@ def check_ml_stack() -> None:
   required = (
       "swift",
       "vllm",
-      "flash_attn",
       "qwen_vl_utils",
       "av",
       "peft",
@@ -64,6 +63,12 @@ def check_ml_stack() -> None:
     mod = importlib.import_module(pkg)
     ver = getattr(mod, "__version__", "installed")
     print(f"  OK: {pkg} ({ver})")
+
+  try:
+    import flash_attn
+    print(f"  OK: flash_attn ({getattr(flash_attn, '__version__', 'installed')})")
+  except ImportError:
+    print("  INFO: flash_attn not installed (PyTorch SDPA will be used)")
 
   try:
     import decord  # noqa: F401

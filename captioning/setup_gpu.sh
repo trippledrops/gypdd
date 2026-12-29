@@ -56,9 +56,10 @@ if [[ "${SKIP_INSTALL}" != "1" ]]; then
       echo "INFO: decord/eva-decord unavailable; using PyAV."
   fi
 
+  # Prebuilt flash-attn wheel only (never compile from source; PyTorch SDPA is used otherwise).
   if ! python3 -c "import flash_attn" >/dev/null 2>&1; then
-    echo "Installing flash-attn..."
-    uv pip install --no-build-isolation flash-attn
+    uv pip install --only-binary=flash-attn flash-attn || \
+      echo "INFO: no prebuilt flash-attn wheel for this torch/CUDA; will use PyTorch SDPA."
   fi
 else
   echo "Skipping package install (SKIP_INSTALL=1)."
