@@ -88,6 +88,7 @@ if [[ "${SKIP_INSTALL}" != "1" ]]; then
     packaging \
     ninja
 
+
   echo "Installing prebuilt flash-attn & causal-conv1d from Astral cu130 index..."
   uv pip install -c /tmp/torch-constraint.txt \
     --index https://wheels.astral.sh/simple/cu130/ \
@@ -119,6 +120,8 @@ python3 "${SCRIPT_DIR}/validate_gpu_env.py" \
   --workspace-dir "${WORKSPACE_DIR}" \
   --rewards-py "${REWARDS_PY}" \
   --model-id "${MODEL_ID}"
+
+uv pip install sentence-transformers scipy
 
 # 7. Freeze tested environment lockfile.
 mkdir -p "${WORKSPACE_DIR}"
