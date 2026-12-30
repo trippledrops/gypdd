@@ -28,11 +28,18 @@ if [[ -f "${VENV_DIR}/bin/activate" ]]; then
   set -u
 fi
 
+export PYTHONUNBUFFERED=1
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export HF_TOKEN=$(cat /workspace/hf_token.txt)
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
-HF_HOME=/workspace/hf_cache hf auth login --token "$HF_TOKEN"
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+
+if [[ -z "${HF_TOKEN:-}" && -f /workspace/hf_token.txt ]]; then
+  export HF_TOKEN="$(tr -d '[:space:]' < /workspace/hf_token.txt)"
+fi
+if [[ -n "${HF_TOKEN:-}" && ! -f "${HF_HOME}/token" ]]; then
+  HF_HOME="${HF_HOME}" hf auth login --token "${HF_TOKEN}" >/dev/null 2>&1 || true
+fi
 
 # Auto-select attention backend: flash_attn if installed, otherwise PyTorch SDPA.
 if [[ -z "${ATTN_IMPL:-}" ]]; then
@@ -70,23 +77,24 @@ echo "TensorBoard logs: ${TB_DIR}"
 echo "  View with: tensorboard --logdir ${TB_DIR} --host 0.0.0.0 --port 6006"
 
 # ------------------------------------------------------------------
-# Stage 1: LoRA SFT (Both GPUs — DDP) + Merge
+# Stage 1: LoRA SFT (1x or 2x GPU) + Merge
 # ------------------------------------------------------------------
 if [[ "${SKIP_SFT}" != "1" ]]; then
   NUM_GPUS="$(nvidia-smi -L | wc -l)"
   if [[ "${NUM_GPUS}" -ge 2 ]]; then
-    SFT_DEVICES="0,1"
+    SFT_ENV=(CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 MASTER_ADDR=127.0.0.1)
     SFT_NPROC=2
     SFT_GRAD_ACCUM=8
   else
-    SFT_DEVICES="0"
+    # On 1 GPU, omit NPROC_PER_NODE to avoid torch.distributed.run rendezvous hangs.
+    SFT_ENV=(CUDA_VISIBLE_DEVICES=0)
     SFT_NPROC=1
     SFT_GRAD_ACCUM=16
   fi
   echo "============================================================"
   echo " Stage 1: LoRA SFT (${SFT_NPROC}x GPU, attn=${ATTN_IMPL})"
   echo "============================================================"
-  CUDA_VISIBLE_DEVICES="${SFT_DEVICES}" NPROC_PER_NODE="${SFT_NPROC}" swift sft \
+  env "${SFT_ENV[@]}" swift sft \
     --model "${MODEL_ID}" \
     --tuner_type lora \
     --lora_rank 32 \
@@ -251,4 +259,3 @@ CUDA_VISIBLE_DEVICES=0 swift infer \
   --result_path "${WORKSPACE_DIR}/val_predictions.jsonl"
 
 echo "Done! Predictions saved to ${WORKSPACE_DIR}/val_predictions.jsonl"
-
