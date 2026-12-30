@@ -113,6 +113,8 @@ grep -qxF "export FORCE_QWENVL_VIDEO_READER=torchcodec" ~/.bashrc 2>/dev/null ||
 grep -qxF "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" ~/.bashrc 2>/dev/null || \
   echo "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" >> ~/.bashrc
 
+uv pip install sentence-transformers scipy
+
 # 6. Hardware summary & Python validation suite.
 echo ""
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv
@@ -120,8 +122,6 @@ python3 "${SCRIPT_DIR}/validate_gpu_env.py" \
   --workspace-dir "${WORKSPACE_DIR}" \
   --rewards-py "${REWARDS_PY}" \
   --model-id "${MODEL_ID}"
-
-uv pip install sentence-transformers scipy
 
 # 7. Freeze tested environment lockfile.
 mkdir -p "${WORKSPACE_DIR}"
@@ -132,4 +132,5 @@ echo "============================================================"
 echo " Setup & Validation Complete!"
 echo " Saved lockfile: ${WORKSPACE_DIR}/requirements-gpu.lock.txt"
 echo "============================================================"
+
 
