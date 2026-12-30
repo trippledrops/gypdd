@@ -33,7 +33,7 @@ export PYTHONUNBUFFERED=1
 export USE_HF=1
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export VIDEO_MAX_PIXELS="${VIDEO_MAX_PIXELS:-131072}"
-export FPS_MAX_FRAMES="${FPS_MAX_FRAMES:-64}"
+export FPS_MAX_FRAMES=768
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
@@ -130,7 +130,7 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
     --dataloader_num_workers 4 \
     --learning_rate 1e-4 \
     --warmup_ratio 0.05 \
-    --max_length 16384 \
+    --max_length 32768 \
     --gradient_checkpointing "${SFT_GRAD_CKPT}" \
     --save_strategy steps \
     --save_steps 100 \
@@ -177,7 +177,7 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --model "${CKPT_DIR}/sft_merged" \
     --vllm_tensor_parallel_size 1 \
     --vllm_gpu_memory_utilization 0.85 \
-    --vllm_max_model_len 16384 \
+    --vllm_max_model_len 32768 \
     --vllm_limit_mm_per_prompt '{"video": 1}' \
     --host 127.0.0.1 \
     --port "${ROLLOUT_PORT}" \
@@ -235,7 +235,7 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --reward_funcs abc_format abc_temporal_iou abc_semantic \
     --reward_weights 0.2 0.4 0.4 \
     --num_generations 4 \
-    --max_completion_length 1024 \
+    --max_completion_length 4096 \
     --torch_dtype bfloat16 \
     --attn_impl "${ATTN_IMPL}" \
     --num_train_epochs 1 \
@@ -282,10 +282,11 @@ CUDA_VISIBLE_DEVICES=0 swift infer \
   --model "${EVAL_MODEL}" \
   --val_dataset "${DATASETS_DIR}/val.jsonl" \
   --infer_backend vllm \
-  --vllm_max_model_len 16384 \
+  --vllm_max_model_len 32768 \
   --vllm_limit_mm_per_prompt '{"video": 1}' \
-  --max_new_tokens 1024 \
+  --max_new_tokens 4096 \
   --result_path "${WORKSPACE_DIR}/val_predictions.jsonl"
 
 echo "Done! Predictions saved to ${WORKSPACE_DIR}/val_predictions.jsonl"
+
 

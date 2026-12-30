@@ -593,10 +593,9 @@ def extract_tiled_video(
   t1_ns = max(all_ts)
   duration_sec = max(0.1, (t1_ns - t0_ns) / 1e9)
 
-  num_frames = min(max_frames, max(2, int(math.ceil(duration_sec * fps))))
-  eff_fps = num_frames / duration_sec
+  num_frames = min(max_frames, max(2, int(duration_sec * fps) + 1))
   target_times_ns = [
-      int(t0_ns + i * (t1_ns - t0_ns) / max(1, num_frames - 1))
+      int(t0_ns + i * 1e9 / fps)
       for i in range(num_frames)
   ]
   frame_rel_times = [(t - t0_ns) / 1e9 for t in target_times_ns]
@@ -641,7 +640,7 @@ def extract_tiled_video(
     composite_frames.append(composite)
 
   del decoded_views
-  _write_mp4(composite_frames, out_mp4, fps=max(1.0, eff_fps))
+  _write_mp4(composite_frames, out_mp4, fps=fps)
   return t0_ns, duration_sec, composite_frames, frame_rel_times
 
 
@@ -839,7 +838,7 @@ def parse_args() -> argparse.Namespace:
   p.add_argument("--holdout-val-tasks", type=int, default=None)
   p.add_argument("--seed", type=int, default=42)
   p.add_argument("--fps", type=float, default=2.0)
-  p.add_argument("--max-frames", type=int, default=64)
+  p.add_argument("--max-frames", type=int, default=100000)
   p.add_argument("--tile-width", type=int, default=640)
   p.add_argument("--tile-height", type=int, default=480)
   p.add_argument(
@@ -1032,4 +1031,5 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
+
 
