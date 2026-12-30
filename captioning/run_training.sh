@@ -20,6 +20,7 @@ MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
 ROLLOUT_PORT="${ROLLOUT_PORT:-8000}"
 SKIP_SFT="${SKIP_SFT:-0}"
 SKIP_GRPO="${SKIP_GRPO:-0}"
+AUTO_RESUME="${AUTO_RESUME:-1}"
 
 if [[ -f "${VENV_DIR}/bin/activate" ]]; then
   set +u
@@ -31,6 +32,8 @@ fi
 export PYTHONUNBUFFERED=1
 export USE_HF=1
 export FORCE_QWENVL_VIDEO_READER=torchcodec
+export VIDEO_MAX_PIXELS="${VIDEO_MAX_PIXELS:-131072}"
+export FPS_MAX_FRAMES="${FPS_MAX_FRAMES:-64}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
@@ -82,20 +85,32 @@ echo "  View with: tensorboard --logdir ${TB_DIR} --host 0.0.0.0 --port 6006"
 # ------------------------------------------------------------------
 if [[ "${SKIP_SFT}" != "1" ]]; then
   NUM_GPUS="$(nvidia-smi -L | wc -l)"
+  SFT_BS="${SFT_BS:-2}"
+  SFT_GRAD_CKPT="${SFT_GRAD_CKPT:-true}"
+  USE_LIGER="${USE_LIGER:-true}"
   if [[ "${NUM_GPUS}" -ge 2 ]]; then
     SFT_ENV=(CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 MASTER_ADDR=127.0.0.1)
     SFT_NPROC=2
-    SFT_GRAD_ACCUM=8
+    SFT_GRAD_ACCUM=4
   else
     # On 1 GPU, omit NPROC_PER_NODE to avoid torch.distributed.run rendezvous hangs.
     SFT_ENV=(CUDA_VISIBLE_DEVICES=0)
     SFT_NPROC=1
-    SFT_GRAD_ACCUM=16
+    SFT_GRAD_ACCUM=8
+  fi
+  SFT_RESUME_ARGS=()
+  if [[ "${AUTO_RESUME}" == "1" ]]; then
+    EXISTING_SFT_CKPT="$(ls -td "${CKPT_DIR}/sft_lora"/checkpoint-* 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${EXISTING_SFT_CKPT}" ]]; then
+      echo "Auto-resuming SFT from ${EXISTING_SFT_CKPT}"
+      SFT_RESUME_ARGS=(--resume_from_checkpoint "${EXISTING_SFT_CKPT}")
+    fi
   fi
   echo "============================================================"
-  echo " Stage 1: LoRA SFT (${SFT_NPROC}x GPU, attn=${ATTN_IMPL})"
+  echo " Stage 1: LoRA SFT (${SFT_NPROC}x GPU, bs=${SFT_BS}, grad_accum=${SFT_GRAD_ACCUM}, attn=${ATTN_IMPL}, liger=${USE_LIGER}, grad_ckpt=${SFT_GRAD_CKPT})"
   echo "============================================================"
   env "${SFT_ENV[@]}" swift sft \
+    "${SFT_RESUME_ARGS[@]}" \
     --model "${MODEL_ID}" \
     --use_hf true \
     --tuner_type lora \
@@ -108,13 +123,15 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
     --split_dataset_ratio 0.05 \
     --torch_dtype bfloat16 \
     --attn_impl "${ATTN_IMPL}" \
+    --use_liger_kernel "${USE_LIGER}" \
     --num_train_epochs 2 \
-    --per_device_train_batch_size 1 \
+    --per_device_train_batch_size "${SFT_BS}" \
     --gradient_accumulation_steps "${SFT_GRAD_ACCUM}" \
+    --dataloader_num_workers 4 \
     --learning_rate 1e-4 \
     --warmup_ratio 0.05 \
-    --max_length 8192 \
-    --gradient_checkpointing true \
+    --max_length 16384 \
+    --gradient_checkpointing "${SFT_GRAD_CKPT}" \
     --save_strategy steps \
     --save_steps 100 \
     --eval_strategy steps \
@@ -189,7 +206,17 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
   fi
   echo "vLLM rollout server is READY (PID ${ROLLOUT_PID})."
 
+  GRPO_RESUME_ARGS=()
+  if [[ "${AUTO_RESUME}" == "1" ]]; then
+    EXISTING_GRPO_CKPT="$(ls -td "${CKPT_DIR}/grpo_lora"/checkpoint-* 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${EXISTING_GRPO_CKPT}" ]]; then
+      echo "Auto-resuming GRPO from ${EXISTING_GRPO_CKPT}"
+      GRPO_RESUME_ARGS=(--resume_from_checkpoint "${EXISTING_GRPO_CKPT}")
+    fi
+  fi
+
   CUDA_VISIBLE_DEVICES=1 swift rlhf \
+    "${GRPO_RESUME_ARGS[@]}" \
     --rlhf_type grpo \
     --model "${CKPT_DIR}/sft_merged" \
     --tuner_type lora \
