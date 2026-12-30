@@ -30,6 +30,9 @@ fi
 
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export HF_TOKEN=$(cat /workspace/hf_token.txt)
+export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
+HF_HOME=/workspace/hf_cache hf auth login --token "$HF_TOKEN"
 
 # Auto-select attention backend: flash_attn if installed, otherwise PyTorch SDPA.
 if [[ -z "${ATTN_IMPL:-}" ]]; then
