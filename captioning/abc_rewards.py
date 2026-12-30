@@ -76,7 +76,7 @@ _ANTONYM_PAIRS = (
 _SEM_MODEL_NAME = os.environ.get("ABC_SEM_MODEL", "BAAI/bge-small-en-v1.5")
 _SEM_BASELINE = float(os.environ.get("ABC_SEM_BASELINE", "0.55"))
 _SEM_ENCODER: Optional[SentenceTransformer] = None
-
+MAX_SUBTASK_NUM = 150
 
 def _get_sem_encoder() -> SentenceTransformer:
   """强制加载 CPU 语义向量模型；加载失败直接抛异常（Fail-Fast）。"""
@@ -272,7 +272,7 @@ class ABCFormatReward(ORM):
       if (
           not isinstance(raw_subtasks, list)
           or not raw_subtasks
-          or len(raw_subtasks) > 30
+          or len(raw_subtasks) > MAX_SUBTASK_NUM
       ):
         rewards.append(0.1)
         continue
