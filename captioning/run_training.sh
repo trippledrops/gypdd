@@ -29,6 +29,7 @@ if [[ -f "${VENV_DIR}/bin/activate" ]]; then
 fi
 
 export PYTHONUNBUFFERED=1
+export USE_HF=1
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
@@ -77,7 +78,7 @@ echo "TensorBoard logs: ${TB_DIR}"
 echo "  View with: tensorboard --logdir ${TB_DIR} --host 0.0.0.0 --port 6006"
 
 # ------------------------------------------------------------------
-# Stage 1: LoRA SFT (1x or 2x GPU) + Merge
+# Stage 1: LoRA SFT (Both GPUs — DDP) + Merge
 # ------------------------------------------------------------------
 if [[ "${SKIP_SFT}" != "1" ]]; then
   NUM_GPUS="$(nvidia-smi -L | wc -l)"
@@ -96,6 +97,7 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
   echo "============================================================"
   env "${SFT_ENV[@]}" swift sft \
     --model "${MODEL_ID}" \
+    --use_hf true \
     --tuner_type lora \
     --lora_rank 32 \
     --lora_alpha 64 \
@@ -259,3 +261,4 @@ CUDA_VISIBLE_DEVICES=0 swift infer \
   --result_path "${WORKSPACE_DIR}/val_predictions.jsonl"
 
 echo "Done! Predictions saved to ${WORKSPACE_DIR}/val_predictions.jsonl"
+
