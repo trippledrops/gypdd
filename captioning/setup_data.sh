@@ -1,6 +1,6 @@
-# Phase A — Data Prep (on the CPU pod)
+# Phase A — Data Prep (on a 16 vCPU pod)
 
-pip install huggingface_hub mcap mcap-protobuf-support av numpy tqdm
+pip install -U huggingface_hub hf_xet mcap mcap-protobuf-support av numpy tqdm
 # Optional if XDOF/ABC-130k needs auth or higher rate limits:
 export HF_TOKEN=$(cat /workspace/hf_token.txt)
 
@@ -8,9 +8,11 @@ export HF_TOKEN=$(cat /workspace/hf_token.txt)
 python3 /workspace/gypdd/captioning/prepare_abc130k_qwen3vl.py --inspect-only
 
 # 1b. Generate SFT (5k) + GRPO (1.5k) + Val (500) -> /workspace/abc130k/datasets/*.jsonl
-# (Use --tier pilot for a quick 1k/400/200 test run first)
-python3 /workspace/gypdd/captioning/prepare_abc130k_qwen3vl.py --tier sweet_spot --num-workers 16
-
-# Optional: reclaim ~85% disk space once videos/ and datasets/ are built
-# rm -rf /workspace/abc130k/raw_mcap
+# Use --tier pilot for a quick test, or --keyframes-only for max speed.
+# Add --tile-width 448 to match VIDEO_MAX_PIXELS=131072 in run_training.sh.
+python3 /workspace/gypdd/captioning/prepare_abc130k_qwen3vl.py \
+  --tier sweet_spot \
+  --num-workers 15 \
+  --download-workers 6 \
+  --keyframe-snap-sec 0.2
 
