@@ -14,7 +14,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/abc130k}"
-VENV_DIR="${VENV_DIR:-/workspace/venv}"
+VENV_DIR="${VENV_DIR:-/opt/swift-env}"
 REWARDS_PY="${REWARDS_PY:-${SCRIPT_DIR}/abc_rewards.py}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
