@@ -4,23 +4,44 @@
 #
 # Usage:
 #   bash run_training.sh
-#   SKIP_SFT=1 bash run_training.sh    # Resume from Stage 2 (GRPO)
+#   SKIP_SFT=1 bash run_training.sh    # Resume from Stage 2 (GRPO) using sft_merged
+#   SKIP_SFT=1 SFT_CKPT=/workspace/abc130k/ckpt/sft_lora/checkpoint-400 bash run_training.sh
+#   SKIP_SFT=1 GRPO_BETA=0.0 bash run_training.sh  # Skip ref-model forward (~30% faster)
 #   SKIP_GRPO=1 bash run_training.sh   # Run SFT + merge only
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace/abc130k}"
-VENV_DIR="${VENV_DIR:-/workspace/venv}"
+VENV_DIR="${VENV_DIR:-/opt/swift-env}"
 DATASETS_DIR="${WORKSPACE_DIR}/datasets"
 CKPT_DIR="${WORKSPACE_DIR}/ckpt"
 TB_DIR="${TB_DIR:-${WORKSPACE_DIR}/tensorboard}"
 REWARDS_PY="${REWARDS_PY:-${SCRIPT_DIR}/abc_rewards.py}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
-ROLLOUT_PORT="${ROLLOUT_PORT:-8000}"
+SFT_CKPT="${SFT_CKPT:-}"
 SKIP_SFT="${SKIP_SFT:-0}"
 SKIP_GRPO="${SKIP_GRPO:-0}"
 AUTO_RESUME="${AUTO_RESUME:-1}"
+
+# vLLM & GRPO settings (57344 covers FPS_MAX_FRAMES=768 at 640x600 + 4096 completion)
+VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-57344}"
+VLLM_GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.55}"
+GRPO_BS="${GRPO_BS:-1}"
+GRPO_GEN_BS="${GRPO_GEN_BS:-16}"
+GRPO_MAX_COMPLETION_LEN="${GRPO_MAX_COMPLETION_LEN:-4096}"
+GRPO_MAX_PROMPT_LEN="${GRPO_MAX_PROMPT_LEN:-$((VLLM_MAX_MODEL_LEN - GRPO_MAX_COMPLETION_LEN))}"
+GRPO_TRUNCATION_STRATEGY="${GRPO_TRUNCATION_STRATEGY:-left}"
+GRPO_NUM_ITERATIONS="${GRPO_NUM_ITERATIONS:-2}"
+GRPO_BETA="${GRPO_BETA:-0.04}"
+GRPO_VLLM_ENABLE_LORA="${GRPO_VLLM_ENABLE_LORA:-false}"
+GRPO_IS_LEVEL="${GRPO_IS_LEVEL:-token}"
+GRPO_ROLLOUT_IS_MODE="${GRPO_ROLLOUT_IS_MODE:-token_truncate}"
+GRPO_ROLLOUT_IS_THRESHOLD="${GRPO_ROLLOUT_IS_THRESHOLD:-2.0}"
+VLLM_ENGINE_KWARGS="${VLLM_ENGINE_KWARGS:-}"
+if [[ -z "${VLLM_ENGINE_KWARGS}" ]]; then
+  VLLM_ENGINE_KWARGS="{\"max_num_batched_tokens\": ${VLLM_MAX_MODEL_LEN}}"
+fi
 
 if [[ -f "${VENV_DIR}/bin/activate" ]]; then
   set +u
@@ -33,7 +54,7 @@ export PYTHONUNBUFFERED=1
 export USE_HF=1
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export VIDEO_MAX_PIXELS="${VIDEO_MAX_PIXELS:-131072}"
-export FPS_MAX_FRAMES=768
+export FPS_MAX_FRAMES="${FPS_MAX_FRAMES:-768}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
@@ -55,15 +76,15 @@ if [[ -z "${ATTN_IMPL:-}" ]]; then
 fi
 echo "Using attention implementation: ${ATTN_IMPL}"
 
-ROLLOUT_PID=""
-cleanup() {
-  if [[ -n "${ROLLOUT_PID}" ]] && kill -0 "${ROLLOUT_PID}" 2>/dev/null; then
-    echo "Stopping vLLM rollout server (PID ${ROLLOUT_PID})..."
-    kill "${ROLLOUT_PID}" 2>/dev/null || true
-    wait "${ROLLOUT_PID}" 2>/dev/null || true
+# Auto-enable Liger kernel for GRPO when liger-kernel >= 0.7.0 is installed.
+if [[ -z "${GRPO_USE_LIGER:-}" ]]; then
+  if python3 -c "import importlib.metadata as m; from packaging.version import parse; raise SystemExit(0 if parse(m.version('liger-kernel')) >= parse('0.7.0') else 1)" >/dev/null 2>&1; then
+    GRPO_USE_LIGER="true"
+  else
+    GRPO_USE_LIGER="false"
   fi
-}
-trap cleanup EXIT
+fi
+echo "GRPO use_liger_kernel: ${GRPO_USE_LIGER}"
 
 find_latest_ckpt() {
   local dir="$1"
@@ -151,60 +172,44 @@ if [[ "${SKIP_SFT}" != "1" ]]; then
     --merge_lora true \
     --output_dir "${CKPT_DIR}/sft_merged"
 else
-  echo "Skipping Stage 1 (SKIP_SFT=1). Expecting ${CKPT_DIR}/sft_merged."
+  if [[ -n "${SFT_CKPT}" ]]; then
+    echo "Skipping Stage 1 (SKIP_SFT=1). Merging explicit SFT_CKPT=${SFT_CKPT} -> ${CKPT_DIR}/sft_merged"
+    rm -rf "${CKPT_DIR}/sft_merged"
+    CUDA_VISIBLE_DEVICES=0 swift export \
+      --adapters "${SFT_CKPT}" \
+      --merge_lora true \
+      --output_dir "${CKPT_DIR}/sft_merged"
+  elif [[ ! -d "${CKPT_DIR}/sft_merged" ]]; then
+    SFT_CKPT="$(find_latest_ckpt "${CKPT_DIR}/sft_lora")"
+    echo "Skipping Stage 1 (SKIP_SFT=1). Merging latest ${SFT_CKPT} -> ${CKPT_DIR}/sft_merged"
+    CUDA_VISIBLE_DEVICES=0 swift export \
+      --adapters "${SFT_CKPT}" \
+      --merge_lora true \
+      --output_dir "${CKPT_DIR}/sft_merged"
+  else
+    echo "Skipping Stage 1 (SKIP_SFT=1). Reusing existing ${CKPT_DIR}/sft_merged."
+  fi
 fi
 
 # ------------------------------------------------------------------
-# Stage 2: LoRA GRPO (GPU 0 = vLLM Rollout, GPU 1 = Trainer) + Merge
+# Stage 2: LoRA GRPO (2x GPU Colocate: DDP Training + DP vLLM Rollout) + Merge
 # ------------------------------------------------------------------
 if [[ "${SKIP_GRPO}" != "1" ]]; then
-  NUM_GPUS="$(nvidia-smi -L | wc -l)"
-  if [[ "${NUM_GPUS}" -lt 2 ]]; then
-    echo "ERROR: Stage 2 GRPO requires >=2 GPUs (GPU 0 rollout + GPU 1 trainer), found ${NUM_GPUS}." >&2
-    exit 1
-  fi
-  echo "============================================================"
-  echo " Stage 2: LoRA GRPO (GPU 0 rollout, GPU 1 trainer)"
-  echo "============================================================"
   if [[ ! -f "${REWARDS_PY}" ]]; then
     echo "ERROR: Missing reward plugin ${REWARDS_PY}" >&2
     exit 1
   fi
 
-  ROLLOUT_LOG="${WORKSPACE_DIR}/rollout.log"
-  echo "Launching vLLM rollout server on GPU 0 (port ${ROLLOUT_PORT})..."
-  CUDA_VISIBLE_DEVICES=0 swift rollout \
-    --model "${CKPT_DIR}/sft_merged" \
-    --vllm_tensor_parallel_size 1 \
-    --vllm_gpu_memory_utilization 0.85 \
-    --vllm_max_model_len 32768 \
-    --vllm_limit_mm_per_prompt '{"video": 1}' \
-    --host 127.0.0.1 \
-    --port "${ROLLOUT_PORT}" \
-    > "${ROLLOUT_LOG}" 2>&1 &
-  ROLLOUT_PID=$!
-
-  echo "Waiting for vLLM rollout server (log: ${ROLLOUT_LOG})..."
-  READY=0
-  for _ in $(seq 1 150); do
-    if ! kill -0 "${ROLLOUT_PID}" 2>/dev/null; then
-      echo "ERROR: vLLM rollout server exited early. Last 40 lines of ${ROLLOUT_LOG}:" >&2
-      tail -n 40 "${ROLLOUT_LOG}" >&2
-      exit 1
-    fi
-    if curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/health/" >/dev/null 2>&1 \
-      || curl -sf "http://127.0.0.1:${ROLLOUT_PORT}/health" >/dev/null 2>&1; then
-      READY=1
-      break
-    fi
-    sleep 2
-  done
-  if [[ "${READY}" != "1" ]]; then
-    echo "ERROR: vLLM rollout server timed out after 300s." >&2
-    tail -n 40 "${ROLLOUT_LOG}" >&2
-    exit 1
+  NUM_GPUS="$(nvidia-smi -L | wc -l)"
+  if [[ "${NUM_GPUS}" -ge 2 ]]; then
+    GRPO_ENV=(CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 MASTER_ADDR=127.0.0.1)
+    GRPO_NPROC=2
+    GRPO_GRAD_ACCUM="${GRPO_GRAD_ACCUM:-4}"
+  else
+    GRPO_ENV=(CUDA_VISIBLE_DEVICES=0)
+    GRPO_NPROC=1
+    GRPO_GRAD_ACCUM="${GRPO_GRAD_ACCUM:-8}"
   fi
-  echo "vLLM rollout server is READY (PID ${ROLLOUT_PID})."
 
   GRPO_RESUME_ARGS=()
   if [[ "${AUTO_RESUME}" == "1" ]]; then
@@ -215,7 +220,21 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     fi
   fi
 
-  CUDA_VISIBLE_DEVICES=1 swift rlhf \
+  GRPO_IS_ARGS=(--importance_sampling_level "${GRPO_IS_LEVEL}")
+  if [[ -n "${GRPO_ROLLOUT_IS_MODE}" ]]; then
+    GRPO_IS_ARGS+=(
+      --rollout_importance_sampling_mode "${GRPO_ROLLOUT_IS_MODE}"
+      --rollout_importance_sampling_threshold "${GRPO_ROLLOUT_IS_THRESHOLD}"
+    )
+  fi
+
+  echo "============================================================"
+  echo " Stage 2: LoRA GRPO (${GRPO_NPROC}x GPU colocate, bs=${GRPO_BS}, grad_accum=${GRPO_GRAD_ACCUM}, gen_bs=${GRPO_GEN_BS}, num_iter=${GRPO_NUM_ITERATIONS}, max_model_len=${VLLM_MAX_MODEL_LEN}, liger=${GRPO_USE_LIGER}, beta=${GRPO_BETA}, rollout_is=${GRPO_ROLLOUT_IS_MODE:-off})"
+  echo "============================================================"
+
+  # Unset PYTORCH_CUDA_ALLOC_CONF so expandable_segments:True does not conflict
+  # with vLLM's CuMemAllocator during colocate sleep/wake_up.
+  env -u PYTORCH_CUDA_ALLOC_CONF "${GRPO_ENV[@]}" swift rlhf \
     "${GRPO_RESUME_ARGS[@]}" \
     --rlhf_type grpo \
     --model "${CKPT_DIR}/sft_merged" \
@@ -227,34 +246,43 @@ if [[ "${SKIP_GRPO}" != "1" ]]; then
     --freeze_aligner true \
     --dataset "${DATASETS_DIR}/grpo.jsonl" \
     --use_vllm true \
-    --vllm_mode server \
-    --vllm_server_host 127.0.0.1 \
-    --vllm_server_port "${ROLLOUT_PORT}" \
-    --vllm_server_timeout 240 \
+    --vllm_mode colocate \
+    --sleep_level 1 \
+    --vllm_tensor_parallel_size 1 \
+    --vllm_gpu_memory_utilization "${VLLM_GPU_MEM_UTIL}" \
+    --vllm_max_model_len "${VLLM_MAX_MODEL_LEN}" \
+    --vllm_limit_mm_per_prompt '{"video": 1}' \
+    --vllm_engine_kwargs "${VLLM_ENGINE_KWARGS}" \
+    --vllm_enable_prefix_caching true \
+    --vllm_mm_processor_cache_gb 8 \
+    --vllm_enable_lora "${GRPO_VLLM_ENABLE_LORA}" \
     --external_plugins "${REWARDS_PY}" \
     --reward_funcs abc_format abc_temporal_iou abc_semantic \
     --reward_weights 0.2 0.4 0.4 \
     --num_generations 4 \
-    --max_completion_length 4096 \
+    --num_iterations "${GRPO_NUM_ITERATIONS}" \
+    --generation_batch_size "${GRPO_GEN_BS}" \
+    --max_length "${GRPO_MAX_PROMPT_LEN}" \
+    --truncation_strategy "${GRPO_TRUNCATION_STRATEGY}" \
+    --max_completion_length "${GRPO_MAX_COMPLETION_LEN}" \
+    "${GRPO_IS_ARGS[@]}" \
     --torch_dtype bfloat16 \
     --attn_impl "${ATTN_IMPL}" \
+    --use_liger_kernel "${GRPO_USE_LIGER}" \
     --num_train_epochs 1 \
-    --per_device_train_batch_size 1 \
-    --gradient_accumulation_steps 8 \
+    --per_device_train_batch_size "${GRPO_BS}" \
+    --gradient_accumulation_steps "${GRPO_GRAD_ACCUM}" \
+    --dataloader_num_workers 4 \
     --learning_rate 1e-5 \
-    --beta 0.04 \
+    --beta "${GRPO_BETA}" \
     --gradient_checkpointing true \
-    --save_steps 200 \
+    --save_steps 25 \
     --logging_steps 5 \
     --report_to tensorboard \
     --logging_dir "${TB_DIR}/grpo" \
     --save_total_limit 2 \
     --add_version false \
     --output_dir "${CKPT_DIR}/grpo_lora"
-
-  # Free GPU 0 before final merge & validation inference.
-  cleanup
-  ROLLOUT_PID=""
 
   GRPO_CKPT="$(find_latest_ckpt "${CKPT_DIR}/grpo_lora")"
   echo "Merging GRPO LoRA checkpoint: ${GRPO_CKPT} -> ${CKPT_DIR}/final_merged"
@@ -278,15 +306,15 @@ fi
 echo "============================================================"
 echo " Stage 3: Validation Inference (${EVAL_MODEL})"
 echo "============================================================"
-CUDA_VISIBLE_DEVICES=0 swift infer \
+env -u PYTORCH_CUDA_ALLOC_CONF CUDA_VISIBLE_DEVICES=0 swift infer \
   --model "${EVAL_MODEL}" \
   --val_dataset "${DATASETS_DIR}/val.jsonl" \
   --infer_backend vllm \
-  --vllm_max_model_len 32768 \
+  --vllm_max_model_len "${VLLM_MAX_MODEL_LEN}" \
   --vllm_limit_mm_per_prompt '{"video": 1}' \
+  --vllm_engine_kwargs "${VLLM_ENGINE_KWARGS}" \
   --max_new_tokens 4096 \
   --result_path "${WORKSPACE_DIR}/val_predictions.jsonl"
 
 echo "Done! Predictions saved to ${WORKSPACE_DIR}/val_predictions.jsonl"
-
 
