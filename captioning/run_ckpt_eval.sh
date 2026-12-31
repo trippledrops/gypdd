@@ -4,9 +4,11 @@ export HF_HOME=/workspace/hf_cache
 export FORCE_QWENVL_VIDEO_READER=torchcodec
 export VIDEO_MAX_PIXELS=131072
 export VIDEO_MAX_TOKEN_NUM=128       # 与训练时保持视觉分辨率一致
-export FPS_MAX_FRAMES=768
+# export FPS_MAX_FRAMES=768
+# 不再限制帧数（注释或删掉 FPS_MAX_FRAMES=64），只保留必要基础变量
+unset FPS_MAX_FRAMES
 
-CKPT="/workspace/abc130k/ckpt/sft_lora/checkpoint-300"
+CKPT="/workspace/abc130k/ckpt/sft_lora/checkpoint-400"
 TAG="$(basename "$CKPT")"
 TMP_MERGED="/tmp/${TAG}_merged"
 OUT_PRED="/workspace/abc130k/preds_${TAG}.jsonl"
@@ -26,6 +28,7 @@ CUDA_VISIBLE_DEVICES=0 swift infer \
   --vllm_gpu_memory_utilization 0.35 \
   --vllm_enforce_eager true \
   --vllm_max_model_len 32768 \
+  --vllm_engine_kwargs '{"max_num_batched_tokens": 32768}' \
   --vllm_limit_mm_per_prompt '{"video": 1}' \
   --max_new_tokens 4096 \
   --write_batch_size 8 \
